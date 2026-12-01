@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import {
     TrendingUp,
     MapPin,
@@ -123,6 +123,18 @@ export function IncomeTab({ transactions, loading, onRefresh }: IncomeTabProps) 
     const [deleting, setDeleting] = useState(false);
     const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
     const [orthoAction, setOrthoAction] = useState<'delete' | 'pause' | 'keep'>('pause');
+    // Parcelas do mesmo pagamento que serão excluídas junto (null = carregando)
+    const [installmentGroup, setInstallmentGroup] = useState<Array<{ id: string; date: string; amount: number }> | null>(null);
+
+    useEffect(() => {
+        if (!confirmDeleteOpen || !selectedTransaction) return;
+        let cancelled = false;
+        setInstallmentGroup(null);
+        financialService.getInstallmentGroup(selectedTransaction.id)
+            .then(group => { if (!cancelled) setInstallmentGroup(group); })
+            .catch(() => { if (!cancelled) setInstallmentGroup([]); });
+        return () => { cancelled = true; };
+    }, [confirmDeleteOpen, selectedTransaction]);
     const [newIncomeOpen, setNewIncomeOpen] = useState(false);
 
     // Card visibility state
@@ -1011,6 +1023,17 @@ export function IncomeTab({ transactions, loading, onRefresh }: IncomeTabProps) 
                                 <p className="text-lg font-bold text-red-600">{formatCurrency(selectedTransaction.amount)}</p>
                             </div>
                         )}
+                        {installmentGroup && installmentGroup.length > 1 && (
+                            <div className="p-3 bg-amber-50 rounded-lg border border-amber-200 space-y-1">
+                                <p className="text-sm font-medium text-amber-800">
+                                    Esta receita é uma parcela. Todas as {installmentGroup.length} parcelas deste pagamento serão excluídas
+                                    ({formatCurrency(installmentGroup.reduce((sum, t) => sum + Number(t.amount || 0), 0))} no total).
+                                </p>
+                                <p className="text-xs text-amber-700">
+                                    Para mudar para antecipado, registre o pagamento de novo no orçamento depois de excluir.
+                                </p>
+                            </div>
+                        )}
                         {selectedTransaction && (() => {
                             const desc = selectedTransaction.description || '';
                             const isOrtho = ['Aparelho Ortodôntico', 'Aparelho ortopédico'].some(t => desc.includes(t));
@@ -1066,7 +1089,7 @@ export function IncomeTab({ transactions, loading, onRefresh }: IncomeTabProps) 
                                     setDeleting(false);
                                 }
                             }}
-                            disabled={deleting}
+                            disabled={deleting || installmentGroup === null}
                             className="gap-2"
                         >
                             {deleting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}

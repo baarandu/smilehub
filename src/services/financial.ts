@@ -4,6 +4,7 @@ import type { FinancialTransaction, FinancialTransactionInsert } from '@/types/d
 import { getToothDisplayName, type ToothEntry } from '@/utils/budgetUtils';
 import { logger } from '@/utils/logger';
 import { toLocalDateString } from '@/utils/formatters';
+import { parseInstallmentSuffix, findInstallmentGroup } from '@/utils/installmentGroup';
 
 export const financialService = {
     /**
@@ -464,14 +465,66 @@ export const financialService = {
             }
         }
 
-        // 4. Delete the transaction
+        // 4. Delete the transaction — and, if it is one parcela of a card installment
+        // payment, every parcela of that payment. Step 2 reverts the whole tooth to
+        // pending, so leaving the other parcelas would keep orphan income in later months
+        // (and re-registering the payment would count it twice).
+        const idsToDelete = handledBySplit
+            ? [transactionId]
+            : (await financialService.getInstallmentGroup(transactionId)).map(t => t.id);
+
         const { error: deleteError } = await supabase
             .from('financial_transactions')
             .delete()
-            .eq('id', transactionId)
+            .in('id', idsToDelete.length ? idsToDelete : [transactionId])
             .eq('clinic_id', clinicId);
 
         if (deleteError) throw deleteError;
+    },
+
+    /**
+     * Parcelas do mesmo pagamento parcelado que a receita informada (inclui ela mesma).
+     * Para receita sem parcela, ou vinda de pagamento dividido (payment_receivables),
+     * retorna só a própria receita.
+     */
+    async getInstallmentGroup(transactionId: string): Promise<Array<{ id: string; date: string; amount: number; description: string | null }>> {
+        const { clinicId } = await getClinicContext();
+        const cols = 'id, date, amount, description, patient_id, related_entity_id, tooth_index, payment_method';
+
+        const { data: txn, error } = await supabase
+            .from('financial_transactions')
+            .select(cols)
+            .eq('id', transactionId)
+            .eq('clinic_id', clinicId)
+            .single();
+        if (error) throw error;
+
+        const target = txn as any;
+        if (!parseInstallmentSuffix(target.description) || !target.patient_id) return [target];
+
+        const { data: linkedReceivable } = await supabase
+            .from('payment_receivables' as any)
+            .select('id')
+            .eq('financial_transaction_id', transactionId)
+            .eq('clinic_id', clinicId)
+            .maybeSingle();
+        if (linkedReceivable) return [target];
+
+        let query = supabase
+            .from('financial_transactions')
+            .select(cols)
+            .eq('clinic_id', clinicId)
+            .eq('type', 'income')
+            .eq('patient_id', target.patient_id);
+        query = target.related_entity_id
+            ? query.eq('related_entity_id', target.related_entity_id)
+            : query.is('related_entity_id', null);
+
+        const { data: candidates, error: candError } = await query;
+        if (candError) throw candError;
+
+        return findInstallmentGroup(target, (candidates || []) as any[])
+            .sort((a: any, b: any) => (a.date || '').localeCompare(b.date || ''));
     },
 
     /**
