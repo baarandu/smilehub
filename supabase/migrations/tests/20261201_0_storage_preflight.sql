@@ -1,7 +1,8 @@
 -- =====================================================================
 -- PREFLIGHT (somente leitura) — rodar no SQL Editor de PRODUÇÃO ANTES de
 -- 20261201_0_storage_clinic_scope.sql. Não altera nada.
--- Buckets: nfse-documents, accountant-submissions, expense-receipts.
+-- Correção 1: nfse-documents, accountant-submissions, expense-receipts
+-- (ler/gravar/apagar) e clinic-logos, clinic-assets (gravar/alterar/apagar).
 --
 -- Rode bloco por bloco e confira:
 --  A) public deve ser false nos 3. Se algum vier TRUE, o bucket está
@@ -11,9 +12,10 @@
 --     submission_storage_select/insert/delete,
 --     expense_receipts_select/insert/delete.
 --     Se aparecer OUTRA política para esses buckets, parar e avisar.
---  C) Políticas de storage.objects SEM filtro de bucket. Precisa vir
---     0 linhas: como políticas permissivas somam, uma política ampla
---     (ex.: USING (true)) manteria o buraco aberto mesmo após a correção.
+--  C) Políticas de storage.objects SEM filtro de bucket. Esperado em prod
+--     (01/12/2026): só as 4 "Clinic members full access mun0q1_0..3" — são
+--     por clínica (não abrem acesso entre clínicas) e saem na CORREÇÃO 2.
+--     Qualquer OUTRA linha aqui: parar e avisar.
 --  D) Objetos cuja 1ª pasta NÃO é uma clínica existente. Ficariam
 --     inacessíveis pelo app depois da correção. Precisa vir 0 linhas
 --     (ou decidir o destino de cada um antes de aplicar).
