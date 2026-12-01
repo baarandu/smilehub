@@ -41,7 +41,7 @@ Deno.test('postEvento usa o campo de evento', async () => {
 Deno.test('getConvenio / getDps / headDps', async () => {
   const a = fake(() => json({ x: 1 }));
   await mk(a.fetchImpl).getConvenio('5002704');
-  assert(a.calls[0].url.endsWith('/parametros_municipais/5002704/convenio'));
+  assertEquals(a.calls[0].url, 'https://adn.producaorestrita.nfse.gov.br/parametrizacao/5002704/convenio');
   const b = fake(() => json({ chaveAcesso: 'K' }));
   const g = await mk(b.fetchImpl).getDps('D1');
   assert(g.ok && g.data.chaveAcesso === 'K');
@@ -136,7 +136,7 @@ Deno.test('meta: http status e só os NOMES das chaves de topo da resposta (nunc
   const f = fake(() => new Response(null, { status: 404 }));
   assertEquals((await mk(f.fetchImpl).headDps('D')).meta, { httpStatus: 404, responseKeys: [] });
   const g = (() => Promise.reject(new TypeError('x'))) as typeof fetch;
-  assertEquals((await mk(g).postDps('GZ')).meta, { httpStatus: 0, responseKeys: [] });
+  assertEquals((await mk(g).postDps('GZ')).meta, { httpStatus: 0, responseKeys: [], netError: 'TypeError: x' });
 });
 
 Deno.test('AbortError / TimeoutError -> timeout', async () => {
@@ -206,4 +206,28 @@ Deno.test('429/503 -> unavailable com Retry-After', async () => {
   const g = await run(400);
   assert(!g.ok);
   if (!g.ok) assertEquals(g.kind, 'rejected');
+});
+
+Deno.test('convênio em produção usa o host ADN de produção', async () => {
+  const a = fake(() => json({}));
+  await mk(a.fetchImpl, 'production').getConvenio('2914901');
+  assertEquals(a.calls[0].url, 'https://adn.nfse.gov.br/parametrizacao/2914901/convenio');
+});
+
+Deno.test('erro de rede: meta.netError traz nome e motivo, sem PEM nem base64 longo', async () => {
+  const pem = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n-----END PRIVATE KEY-----';
+  const longB64 = 'A'.repeat(80);
+  const fetchImpl = (() => {
+    const err = new TypeError(`error sending request: client error (Connect): received fatal alert: HandshakeFailure ${pem} ${longB64}`);
+    return Promise.reject(err);
+  }) as unknown as typeof fetch;
+  const r = await createNfseClient({ env: 'test', certPem: 'C', keyPem: 'K', fetchImpl }).getConvenio('1');
+  assertEquals(r.ok, false);
+  const ne = (r as { meta?: { netError?: string } }).meta?.netError ?? '';
+  assert(ne.startsWith('TypeError: error sending request'), ne);
+  assert(ne.includes('HandshakeFailure'), ne);
+  assert(!ne.includes('BEGIN'), ne);
+  assert(!ne.includes('MIIEvQ'), ne);
+  assert(!ne.includes(longB64), ne);
+  assert(ne.length <= 300, String(ne.length));
 });

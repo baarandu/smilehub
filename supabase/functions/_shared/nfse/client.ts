@@ -7,8 +7,13 @@ const BASE_URLS: Record<NfseEnv, string> = {
   test: 'https://sefin.producaorestrita.nfse.gov.br/SefinNacional',
   production: 'https://sefin.nfse.gov.br/SefinNacional',
 };
+// Parâmetros municipais ficam no ADN (/parametrizacao), não na Sefin. Confirmado em 01/12/2026:
+// sefin…/SefinNacional/parametros_municipais/* responde 404.
+const PARAM_URLS: Record<NfseEnv, string> = {
+  test: 'https://adn.producaorestrita.nfse.gov.br/parametrizacao',
+  production: 'https://adn.nfse.gov.br/parametrizacao',
+};
 const PATHS = {
-  convenio: (ibge: string) => `/parametros_municipais/${encodeURIComponent(ibge)}/convenio`,
   nfse: () => '/nfse',
   dps: (id: string) => `/dps/${encodeURIComponent(id)}`,
   eventos: (chave: string) => `/nfse/${encodeURIComponent(chave)}/eventos`,
@@ -24,7 +29,19 @@ export function baseUrl(env: NfseEnv): string {
  * meta: diagnóstico seguro para auditoria (Task 10 confirma os nomes reais dos campos): status HTTP
  * (0 = não houve resposta) e só os NOMES das chaves de topo do JSON devolvido — nunca valores.
  */
-export type ApiMeta = { httpStatus: number; responseKeys: string[] };
+export type ApiMeta = { httpStatus: number; responseKeys: string[]; netError?: string };
+
+// Motivo técnico de um erro de rede, seguro para auditoria: sem blocos PEM, sem trechos base64 longos.
+function safeNetError(e: unknown): string {
+  const err = e as { name?: string; message?: string; cause?: { message?: string } };
+  let msg = `${err?.name ?? 'Error'}: ${err?.message ?? String(e)}`;
+  if (err?.cause?.message) msg += ` | cause: ${err.cause.message}`;
+  msg = msg
+    .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, '[pem]')
+    .replace(/-----BEGIN[\s\S]*/g, '[pem]')
+    .replace(/[A-Za-z0-9+/=]{40,}/g, '[b64]');
+  return msg.slice(0, 300);
+}
 
 /**
  * Failure kinds:
@@ -111,7 +128,7 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
         mtls = mtlsFetch(opts.certPem, opts.keyPem, opts.createHttpClientImpl ?? (Deno as any).createHttpClient);
       }
       const doFetch = opts.fetchImpl ?? mtls!.fetch;
-      res = await doFetch(base + path, {
+      res = await doFetch(path.startsWith('https://') ? path : base + path, {
         method,
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -128,7 +145,7 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
       }
       const name = (e as { name?: string })?.name;
       const kind = name === 'AbortError' || name === 'TimeoutError' ? 'timeout' : 'network';
-      return { ok: false, status: 0, kind, codes: [], meta: { httpStatus: 0, responseKeys: [] } };
+      return { ok: false, status: 0, kind, codes: [], meta: { httpStatus: 0, responseKeys: [], netError: safeNetError(e) } };
     } finally {
       try { mtls?.close(); } catch { /* ignore */ }
     }
@@ -155,7 +172,8 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
 
   const obj = (p: unknown) => (p && typeof p === 'object' ? p as Record<string, unknown> : {});
   return {
-    getConvenio: (ibge) => request('GET', PATHS.convenio(ibge), undefined, (_s, p) => p),
+    getConvenio: (ibge) =>
+      request('GET', `${PARAM_URLS[opts.env]}/${encodeURIComponent(ibge)}/convenio`, undefined, (_s, p) => p),
     postDps: (gz) => request('POST', PATHS.nfse(), { [BODY_DPS]: gz }, (_s, p) => obj(p) as { chaveAcesso?: string; nfseXmlGZipB64?: string }),
     headDps: async (id) => {
       const r = await request('HEAD', PATHS.dps(id), undefined, () => ({ exists: true }));

@@ -19,3 +19,8 @@ Deno.test("auditMeta: usa meta quando há; senão o status", () => {
   );
   assertEquals(auditMeta({ ok: false, status: 503, kind: "unavailable", codes: [] }), { http_status: 503, response_keys: [] });
 });
+
+Deno.test('auditMeta inclui net_error quando houver', () => {
+  const m = auditMeta({ ok: false, status: 0, kind: 'network', codes: [], meta: { httpStatus: 0, responseKeys: [], netError: 'TypeError: x' } });
+  assertEquals(m, { http_status: 0, response_keys: [], net_error: 'TypeError: x' });
+});

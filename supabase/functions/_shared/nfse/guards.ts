@@ -9,6 +9,13 @@ export function certExpired(issuer: { cert_valid_until?: string | null }, now: D
 }
 
 /** Diagnóstico seguro para audit_logs: status HTTP e só os NOMES das chaves de topo da resposta. */
-export function auditMeta(r: ApiResult<unknown>): { http_status: number; response_keys: string[] } {
-  return { http_status: r.meta?.httpStatus ?? r.status, response_keys: r.meta?.responseKeys ?? [] };
+export function auditMeta(
+  r: ApiResult<unknown>,
+): { http_status: number; response_keys: string[]; net_error?: string } {
+  const m: { http_status: number; response_keys: string[]; net_error?: string } = {
+    http_status: r.meta?.httpStatus ?? r.status,
+    response_keys: r.meta?.responseKeys ?? [],
+  };
+  if (r.meta?.netError) m.net_error = r.meta.netError;
+  return m;
 }
