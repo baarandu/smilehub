@@ -35,3 +35,18 @@ Algoritmos usados: C14N inclusiva 1.0, enveloped, RSA-SHA256, SHA-256, `KeyInfo/
 - **Código nacional de odontologia: `041201`** (Anexo B, item 4.12, desdobro 01).
 - Composição do `Id` (`DPS` + 42 dígitos) e `versao="1.01"`.
 - Campos mínimos obrigatórios da DPS (ver `dps.ts`).
+
+## Prioridades para o início da fase 1
+
+1. **Sanitizar texto livre** (descrição, nome do tomador): remover caracteres proibidos em XML 1.0. Hoje xmldom/xml-crypto geram XML inválido sem erro.
+2. **Abrir o A1 real da Essência** (provável export do Windows, RC2-40) com `pem.ts` e ler o documento pela extensão OtherName. Se falhar, o upload quebra na primeira tela.
+3. **Validar entradas do `dpsId`** (série ≤ 5 dígitos, documento 11/14 dígitos, número 1..15 dígitos): a proteção contra nota duplicada depende do `dps_id` correto.
+4. **Primeiro teste em produção restrita: o campo `serie`.** A cópia local do XSD foi alterada (ver `xsd/SOURCE.txt`: só o pattern de `TSSerieDPS`, `^0{0,4}\d{1,5}$` → `0{0,4}\d{1,5}`). Antes, conferir se já há XSD oficial mais novo que v1.01-20260209 (em 01/12/2026 era a versão "atual" no portal).
+
+Limpeza ao longo da fase 1: frase "whitespace adicionado" (é só dentro de `infDPS`); citar fonte de tipo de inscrição 1=CPF/2=CNPJ; comentário "placeholder" em `dps.ts`; testes negativos conferirem motivo `REFERENCE`; `pem_test` depender do openssl local.
+
+## Perguntas ao contador
+
+- `regEspTrib` (regime especial): spike usa `0 – Nenhum`. Qual o certo para clínica no Simples e para dentista PFAE (`5 – Profissional Autônomo`?)
+- `opSimpNac` / regime de apuração do Simples e se a alíquota de ISS vai na nota.
+- CNPJ PFAE: base normativa e qual certificado (e-CPF do titular ou e-CNPJ).
