@@ -231,3 +231,20 @@ Deno.test('erro de rede: meta.netError traz nome e motivo, sem PEM nem base64 lo
   assert(!ne.includes(longB64), ne);
   assert(ne.length <= 300, String(ne.length));
 });
+
+Deno.test('cliente mTLS força HTTP/1.1 (a Sefin/IIS recusa HTTP/2 com certificado de cliente)', async () => {
+  let seenOpts: Record<string, unknown> | undefined;
+  const client = createNfseClient({
+    env: 'test', certPem: 'CERT', keyPem: 'KEY',
+    createHttpClientImpl: (o: Record<string, unknown>) => {
+      seenOpts = o;
+      return { close() {} };
+    },
+  } as unknown as Parameters<typeof createNfseClient>[0]);
+  // fetch real não é chamado com sucesso aqui (cliente falso); só importa o que foi passado ao criar o cliente
+  await client.headDps('DPS' + '1'.repeat(42)).catch(() => {});
+  assertEquals(seenOpts?.http2, false);
+  assertEquals(seenOpts?.http1, true);
+  assertEquals(seenOpts?.cert, 'CERT');
+  assertEquals(seenOpts?.key, 'KEY');
+});

@@ -81,12 +81,14 @@ export type NfseClientOpts = {
 };
 
 // deno-lint-ignore no-explicit-any
-type CreateHttpClient = (o: { cert: string; key: string }) => any;
+type CreateHttpClient = (o: { cert: string; key: string; http1: boolean; http2: boolean }) => any;
 
 // Fetch mTLS: um HttpClient por requisição, fechado por quem consome (close()).
 function mtlsFetch(certPem: string, keyPem: string, create: CreateHttpClient): { fetch: typeof fetch; close: () => void } {
   // deno-lint-ignore no-explicit-any
-  const client = create({ cert: certPem, key: keyPem }) as any;
+  // HTTP/1.1 apenas: a Sefin (IIS) recusa HTTP/2 com certificado de cliente
+  // ("http2 error: endpoint requires HTTP/1.1", visto em produção restrita em 01/12/2026).
+  const client = create({ cert: certPem, key: keyPem, http1: true, http2: false }) as any;
   // deno-lint-ignore no-explicit-any
   return { fetch: ((i: any, init: any) => fetch(i, { ...init, client })) as typeof fetch, close: () => client.close?.() };
 }
