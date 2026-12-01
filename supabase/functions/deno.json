@@ -5,7 +5,7 @@
         ]
     },
     "tasks": {
-        "test-nfse": "deno test -A _shared/nfse nfse-certificate"
+        "test-nfse": "deno test -A _shared/nfse nfse-certificate nfse-verify"
     },
     "imports": {
         "stripe": "https://esm.sh/stripe@17.5.0?target=deno",
