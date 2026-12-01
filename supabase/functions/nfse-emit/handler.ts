@@ -303,23 +303,16 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       return json(400, { code: "certificate_rejected", document_id: documentId, message: friendlyMessage("E1200") });
     }
 
+    // unavailable | timeout | network | uncertain: pending_check. Nunca reservar outro número para esta nota;
+    // a verificação posterior consulta /dps primeiro. rejection_* ficam NULL; o motivo vai só na resposta.
+    if (!(await updateDoc({ status: "pending_check", rejection_code: null, rejection_message: null, last_attempt_at: attemptAt }))) {
+      throw new Error("pending_update_failed");
+    }
     if (r.kind === "unavailable") {
-      // 503/429: não processado. Fase 1 não tem fila: a reserva fecha como rejeitada.
-      await updateDoc({
-        status: "rejected",
-        rejection_code: "GOV_UNAVAILABLE",
-        rejection_message: "Serviço da NFS-e indisponível. Tente novamente mais tarde.",
-        last_attempt_at: attemptAt,
-      });
-      audit("unavailable");
-      const out: Record<string, unknown> = { code: "government_unavailable", document_id: documentId };
+      audit("unavailable_pending_check");
+      const out: Record<string, unknown> = { code: "government_unavailable", document_id: documentId, status: "pending_check" };
       if (r.retryAfterSeconds !== undefined) out.retryAfterSeconds = r.retryAfterSeconds;
       return json(503, out);
-    }
-
-    // timeout | network | uncertain: pode ter chegado. Nunca reservar outro número para esta nota.
-    if (!(await updateDoc({ status: "pending_check", last_attempt_at: attemptAt }))) {
-      throw new Error("pending_update_failed");
     }
     audit("pending_check");
     return json(202, { document_id: documentId, status: "pending_check" });

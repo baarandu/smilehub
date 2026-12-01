@@ -223,13 +223,27 @@ Deno.test("auth: rejected CERT_REJECTED e 400 certificate_rejected", async () =>
   assertEquals(onlyDoc(db).rejection_code, "CERT_REJECTED");
 });
 
-Deno.test("unavailable: rejected GOV_UNAVAILABLE e 503 com retryAfterSeconds", async () => {
+Deno.test("unavailable (503/429): pending_check, nunca rejected, uma única reserva; 503 com retryAfterSeconds", async () => {
+  for (const status of [503, 429]) {
+    const db = await seed();
+    const r = await run(db, req({ token: "tok-admin" }), fail("unavailable", status, { retryAfterSeconds: 30 }));
+    assertEquals(r.status, 503);
+    const doc = onlyDoc(db);
+    assertEquals(r.body, { code: "government_unavailable", document_id: doc.id, status: "pending_check", retryAfterSeconds: 30 });
+    assertEquals(doc.status, "pending_check");
+    assertFalse(db.updates.some((u) => u.table === "nfse_documents" && u.patch.status === "rejected"));
+    assertEquals(doc.rejection_code ?? null, null);
+    assertEquals(doc.rejection_message ?? null, null);
+    assertEquals(doc.last_attempt_at, NOW.toISOString());
+    assertEquals(db.rpcCalls.filter((c) => c.fn === "nfse_reserve_dps").length, 1);
+    assertEquals(issuer(db).status, "verified");
+  }
+});
+
+Deno.test("unavailable sem Retry-After: campo omitido", async () => {
   const db = await seed();
-  const r = await run(db, req({ token: "tok-admin" }), fail("unavailable", 503, { retryAfterSeconds: 30 }));
-  assertEquals(r.status, 503);
-  assertEquals(r.body, { code: "government_unavailable", document_id: onlyDoc(db).id, retryAfterSeconds: 30 });
-  assertEquals(onlyDoc(db).rejection_code, "GOV_UNAVAILABLE");
-  assertEquals(onlyDoc(db).status, "rejected");
+  const r = await run(db, req({ token: "tok-admin" }), fail("unavailable", 503));
+  assertEquals(r.body, { code: "government_unavailable", document_id: onlyDoc(db).id, status: "pending_check" });
 });
 
 Deno.test("environment production: 400 production_disabled sem tocar no banco nem no cliente", async () => {
