@@ -11,7 +11,7 @@ whitespace adicionado. gzip+base64 ida e volta preserva bytes e assinatura. 15/1
 
 | peça | lib/versão | obs |
 |---|---|---|
-| pfx → PEM | `npm:node-forge@1.3.1` (+ `@types/node-forge@1.3.11`) | abre pfx legado (3DES) **e** moderno do OpenSSL 3 (AES-256/PBKDF2) |
+| pfx → PEM | `npm:node-forge@1.3.1` (+ `@types/node-forge@1.3.11`); certificado de teste gerado em tempo de teste (`fixtures.ts`), nada versionado | abre pfx legado (3DES) **e** moderno do OpenSSL 3 (AES-256/PBKDF2) |
 | XML | `npm:@xmldom/xmldom@0.9` | escapa `& < "` corretamente |
 | assinatura | `npm:xml-crypto@6` | roda no Deno sem ajustes |
 | gzip/base64 | `CompressionStream` + `jsr:@std/encoding` | nativo |

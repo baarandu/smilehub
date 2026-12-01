@@ -1,12 +1,14 @@
 import { assert, assertFalse, assertStringIncludes } from "@std/assert";
 import { pfxToPem } from "./pem.ts";
+import { getFixture } from "./fixtures.ts";
 import { buildDpsXml, dpsId, SAMPLE } from "./dps.ts";
 import { signDps } from "./sign.ts";
 import { validateXsd } from "./xsd_helper.ts";
 import { verifyXmlsec } from "./xmlsec_helper.ts";
 
-const CERT = new URL("./fixtures/test-cert.pem", import.meta.url).pathname;
-const { keyPem, certPem } = pfxToPem(await Deno.readFile(new URL("./fixtures/test.pfx", import.meta.url)), "teste123");
+const fx = await getFixture();
+const CERT = fx.certPemPath;
+const { keyPem, certPem } = pfxToPem(fx.pfx, fx.password);
 const signed = signDps(buildDpsXml(SAMPLE), keyPem, certPem);
 
 Deno.test("DPS assinada continua válida no XSD", async () => {
