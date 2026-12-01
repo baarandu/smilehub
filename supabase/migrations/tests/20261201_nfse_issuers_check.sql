@@ -881,3 +881,7 @@ END
 $check$;
 
 ROLLBACK;
+
+-- Linha visível no SQL Editor (que não mostra RAISE NOTICE). Se o bloco acima
+-- falhar, nada depois dele roda e o erro "FALHA: …" aparece na tela.
+SELECT 'NFS-e check OK' AS resultado;
