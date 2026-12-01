@@ -12,12 +12,20 @@
 -- Só aditiva para os dados existentes: toda nota atual recebe
 -- environment='production' pelo default e nenhuma muda de categoria.
 --
--- "Tem nota" nas funções recriadas = environment='production' AND
--- status IN ('issued','substituted'). Hoje (antes desta migration) a regra é
--- status != 'canceled', e os únicos status possíveis são issued/canceled/
--- substituted — então para os dados existentes as duas regras são idênticas.
--- Os status novos (processing, pending_check, rejected) e as notas de teste
--- não contam.
+-- Nota substituída (status 'substituted') e a sua substituta ('issued') são
+-- duas linhas para um único serviço. Por isso, a regra tem dois usos:
+--  * EXISTÊNCIA ("este pagamento tem nota?": get_payments_without_nfse e a
+--    contagem de pagamentos sem NFS-e do checklist) = environment='production'
+--    AND status IN ('issued','substituted').
+--  * CONTAGEM e SOMA de notas/valores (note_count e total_service_value do
+--    relatório por dentista, contagem de NFS-e do checklist) =
+--    environment='production' AND status = 'issued' — a substituída não conta
+--    nem soma, senão o serviço apareceria em dobro.
+-- Hoje (antes desta migration) a regra é status != 'canceled', e os únicos
+-- status possíveis são issued/canceled/substituted — então a existência não
+-- muda para os dados existentes (a contagem/soma passa a ignorar as
+-- substituídas, que antes entravam em dobro). Os status novos (processing,
+-- pending_check, rejected) e as notas de teste não contam em nenhum dos usos.
 -- ============================================================
 
 BEGIN;
@@ -609,18 +617,19 @@ AS $$
           )
         )
     )
-    AND (
-      ft.patient_id IS NULL OR
-      EXISTS (
-        SELECT 1 FROM public.clinic_users cu
-        WHERE cu.clinic_id = p_clinic_id
-          AND cu.user_id = auth.uid()
-      )
+    -- só membro da clínica (antes só valia para linhas com paciente; agora é
+    -- incondicional: sem auth.uid() ou de outra clínica devolve 0 linhas)
+    AND EXISTS (
+      SELECT 1 FROM public.clinic_users cu
+      WHERE cu.clinic_id = p_clinic_id
+        AND cu.user_id = auth.uid()
     )
   ORDER BY ft.date DESC;
 $$;
 
-GRANT EXECUTE ON FUNCTION public.get_payments_without_nfse(uuid, int, int) TO authenticated;
+-- em prod o EXECUTE estava aberto a PUBLIC/anon; fecha (idempotente)
+REVOKE EXECUTE ON FUNCTION public.get_payments_without_nfse(uuid, int, int) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_payments_without_nfse(uuid, int, int) TO authenticated, service_role;
 
 -- 9.2) get_accountant_checklist — base: 20260709_exclude_patient_credit_from_nfse_pending.sql
 CREATE OR REPLACE FUNCTION public.get_accountant_checklist(
@@ -668,7 +677,7 @@ BEGIN
   WHERE clinic_id = p_clinic_id
     AND issue_date BETWEEN v_start AND v_end
     AND environment = 'production'
-    AND status IN ('issued', 'substituted');
+    AND status = 'issued';
 
   -- 3) Payments WITHOUT NFS-e (sincronizado com get_payments_without_nfse)
   SELECT COUNT(*) INTO v_payments_without_nfse_count
@@ -803,7 +812,9 @@ BEGIN
 END;
 $$;
 
-GRANT EXECUTE ON FUNCTION public.get_accountant_checklist(uuid, int, int) TO authenticated;
+-- em prod o EXECUTE estava aberto a PUBLIC/anon; fecha (idempotente)
+REVOKE EXECUTE ON FUNCTION public.get_accountant_checklist(uuid, int, int) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_accountant_checklist(uuid, int, int) TO authenticated, service_role;
 
 -- 9.3) get_nfse_report_by_dentist — base: 20260604_nfse_dentist_report.sql
 CREATE OR REPLACE FUNCTION public.get_nfse_report_by_dentist(
@@ -834,12 +845,19 @@ AS $$
     FROM public.nfse_documents n
     LEFT JOIN public.patients p ON p.id = n.patient_id
     WHERE n.clinic_id = p_clinic_id
-      -- só nota real emitida (teste, rejeitada, em emissão e cancelada não)
+      -- só nota real emitida conta e soma (teste, rejeitada, em emissão, cancelada
+      -- e substituída não: a substituta já representa o serviço)
       AND n.environment = 'production'
-      AND n.status IN ('issued', 'substituted')
+      AND n.status = 'issued'
       AND EXTRACT(YEAR FROM n.issue_date) = p_year
       AND (p_month IS NULL OR EXTRACT(MONTH FROM n.issue_date) = p_month)
       AND n.dentist_id IS NOT NULL
+      -- só membro da clínica (sem auth.uid() ou de outra clínica: 0 linhas)
+      AND EXISTS (
+        SELECT 1 FROM public.clinic_users cu
+        WHERE cu.clinic_id = p_clinic_id
+          AND cu.user_id = auth.uid()
+      )
   )
   SELECT
     f.dentist_id,
@@ -863,7 +881,9 @@ AS $$
   ORDER BY total_service_value DESC;
 $$;
 
-GRANT EXECUTE ON FUNCTION public.get_nfse_report_by_dentist(uuid, int, int) TO authenticated;
+-- em prod o EXECUTE estava aberto a PUBLIC/anon; fecha (idempotente)
+REVOKE EXECUTE ON FUNCTION public.get_nfse_report_by_dentist(uuid, int, int) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_nfse_report_by_dentist(uuid, int, int) TO authenticated, service_role;
 
 -- ------------------------------------------------------------
 -- 10) clinic_features — recursos liberados por clínica

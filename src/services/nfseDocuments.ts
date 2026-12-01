@@ -32,6 +32,21 @@ async function uploadFile(path: string, file: File): Promise<string> {
   return path;
 }
 
+/**
+ * Totais do resumo do pacote mensal. Nota substituída e a sua substituta são
+ * duas linhas para um serviço: só 'issued' conta e soma (a substituída continua
+ * listada e com os arquivos no ZIP).
+ */
+export function summarizeNfseDocs(docs: Array<{ status: string; service_value: number | string }>) {
+  const issued = docs.filter((d) => d.status === 'issued');
+  return {
+    issuedCount: issued.length,
+    substitutedCount: docs.filter((d) => d.status === 'substituted').length,
+    canceledCount: docs.filter((d) => d.status === 'canceled').length,
+    totalIssued: issued.reduce((sum, d) => sum + Number(d.service_value), 0),
+  };
+}
+
 export const nfseDocumentsService = {
   async create(input: NfseUploadInput): Promise<NfseDocument> {
     const { clinicId, userId } = await getClinicContext();
@@ -427,14 +442,15 @@ export const nfseDocumentsService = {
       ]),
     );
 
-    const totalIssued = activeDocs.reduce((sum, d) => sum + Number(d.service_value), 0);
+    const { issuedCount, substitutedCount, canceledCount, totalIssued } = summarizeNfseDocs(docs);
     const summary = [
       `Resumo NFS-e - ${year}/${String(month).padStart(2, '0')}`,
       ``,
       `Total de notas no periodo: ${docs.length}`,
-      `Notas ativas: ${activeDocs.length}`,
-      `Notas canceladas: ${docs.filter((d) => d.status === 'canceled').length}`,
-      `Valor total ativo: R$ ${totalIssued.toFixed(2)}`,
+      `Notas emitidas: ${issuedCount}`,
+      `Notas substituidas (listadas, nao somadas): ${substitutedCount}`,
+      `Notas canceladas: ${canceledCount}`,
+      `Valor total emitido: R$ ${totalIssued.toFixed(2)}`,
       ``,
       `A planilha _notas_fiscais_${year}_${String(month).padStart(2, '0')}.csv contem as notas em formato tabular.`,
       `Arquivos XML/PDF anexados permanecem neste pacote quando disponiveis.`,

@@ -6,6 +6,11 @@
 -- índice de número da nota, remove as colunas novas de nfse_documents e
 -- dropa função/trigger/tabelas novas.
 --
+-- ATENÇÃO — SEGURANÇA: os 3 textos restaurados são os ANTIGOS e os GRANTs voltam
+-- ao estado original de prod (EXECUTE para PUBLIC e anon). O relatório por
+-- dentista antigo não verifica quem chama: reverter REABRE o acesso anônimo.
+-- Usar só em emergência e refazer o REVOKE FROM PUBLIC, anon logo depois.
+--
 -- ATENÇÃO — perda de dados intencional:
 --   * notas com environment='test' (notas de teste da produção restrita) são
 --     APAGADAS (não existiam antes; arquivos no bucket ficam órfãos);
@@ -109,7 +114,8 @@ AS $$
   ORDER BY ft.date DESC;
 $$;
 
-GRANT EXECUTE ON FUNCTION public.get_payments_without_nfse(uuid, int, int) TO authenticated;
+REVOKE ALL ON FUNCTION public.get_payments_without_nfse(uuid, int, int) FROM PUBLIC, postgres, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.get_payments_without_nfse(uuid, int, int) TO PUBLIC, postgres, anon, authenticated, service_role;
 
 -- 1.2) get_accountant_checklist — de 20260709_exclude_patient_credit_from_nfse_pending.sql
 CREATE OR REPLACE FUNCTION public.get_accountant_checklist(
@@ -290,7 +296,8 @@ BEGIN
 END;
 $$;
 
-GRANT EXECUTE ON FUNCTION public.get_accountant_checklist(uuid, int, int) TO authenticated;
+REVOKE ALL ON FUNCTION public.get_accountant_checklist(uuid, int, int) FROM PUBLIC, postgres, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.get_accountant_checklist(uuid, int, int) TO PUBLIC, postgres, anon, authenticated, service_role;
 
 -- 1.3) get_nfse_report_by_dentist — de 20260604_nfse_dentist_report.sql
 CREATE OR REPLACE FUNCTION public.get_nfse_report_by_dentist(
@@ -348,7 +355,8 @@ AS $$
   ORDER BY total_service_value DESC;
 $$;
 
-GRANT EXECUTE ON FUNCTION public.get_nfse_report_by_dentist(uuid, int, int) TO authenticated;
+REVOKE ALL ON FUNCTION public.get_nfse_report_by_dentist(uuid, int, int) FROM PUBLIC, postgres, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.get_nfse_report_by_dentist(uuid, int, int) TO PUBLIC, postgres, anon, authenticated, service_role;
 
 -- 2) Função de reserva de DPS
 DROP FUNCTION IF EXISTS public.nfse_reserve_dps(uuid, text, uuid, text, text, text, text);

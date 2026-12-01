@@ -42,6 +42,9 @@ DECLARE
   v_issuer2 uuid;
   v_res3 record;
   v_srv_note uuid;
+  v_fn text;
+  v_val_before numeric;
+  v_val_after numeric;
 BEGIN
   -- ----------------------------------------------------------
   -- 1) Objetos existem
@@ -782,6 +785,93 @@ BEGIN
     IF (v_chk_after #>> '{items,nfse,count}')::int <> (v_chk_before #>> '{items,nfse,count}')::int + 1 THEN
       RAISE EXCEPTION 'FALHA (controle): nota de produção não contou no checklist';
     END IF;
+
+    -- ------------------------------------------------------------
+    -- 8b) Nota substituída + substituta = um serviço: "tem nota" para a
+    --     pendência, mas conta/soma uma vez só em relatório e checklist
+    -- ------------------------------------------------------------
+    DELETE FROM public.nfse_documents WHERE clinic_id = v_clinic AND invoice_number = 'CHECK-PROD-1';
+    SELECT count(*) INTO v_pending_before FROM public.get_payments_without_nfse(v_clinic, v_year, v_month);
+    v_chk_before := public.get_accountant_checklist(v_clinic, v_year, v_month);
+    SELECT COALESCE(sum(note_count), 0), COALESCE(sum(total_service_value), 0)
+      INTO v_rep_before, v_val_before
+      FROM public.get_nfse_report_by_dentist(v_clinic, v_year, v_month);
+
+    -- só a substituída: o pagamento já tem nota (sai da pendência), mas não conta nem soma
+    INSERT INTO public.nfse_documents (clinic_id, financial_transaction_id, dentist_id, invoice_number,
+                                       issue_date, service_value, status, environment)
+    VALUES (v_clinic, v_ft.id, v_user, 'CHECK-SUBST-1', v_ft.date, 7, 'substituted', 'production');
+    SELECT count(*) INTO v_pending_after FROM public.get_payments_without_nfse(v_clinic, v_year, v_month);
+    IF v_pending_after <> v_pending_before - 1 THEN
+      RAISE EXCEPTION 'FALHA: nota substituída não tirou o pagamento da lista de pendentes (% → %)',
+        v_pending_before, v_pending_after;
+    END IF;
+
+    -- a substituta emitida para o mesmo serviço
+    INSERT INTO public.nfse_documents (clinic_id, financial_transaction_id, dentist_id, invoice_number,
+                                       issue_date, service_value, status, environment)
+    VALUES (v_clinic, v_ft.id, v_user, 'CHECK-SUBST-2', v_ft.date, 7, 'issued', 'production');
+
+    SELECT COALESCE(sum(note_count), 0), COALESCE(sum(total_service_value), 0)
+      INTO v_rep_after, v_val_after
+      FROM public.get_nfse_report_by_dentist(v_clinic, v_year, v_month);
+    IF v_rep_after <> v_rep_before + 1 THEN
+      RAISE EXCEPTION 'FALHA: par substituída+emitida contou % notas no relatório por dentista (esperado 1)',
+        v_rep_after - v_rep_before;
+    END IF;
+    IF v_val_after <> v_val_before + 7 THEN
+      RAISE EXCEPTION 'FALHA: par substituída+emitida somou % no relatório por dentista (esperado 7, uma vez)',
+        v_val_after - v_val_before;
+    END IF;
+    v_chk_after := public.get_accountant_checklist(v_clinic, v_year, v_month);
+    IF (v_chk_after #>> '{items,nfse,count}')::int <> (v_chk_before #>> '{items,nfse,count}')::int + 1 THEN
+      RAISE EXCEPTION 'FALHA: par substituída+emitida contou % no checklist (esperado 1)',
+        (v_chk_after #>> '{items,nfse,count}')::int - (v_chk_before #>> '{items,nfse,count}')::int;
+    END IF;
+    SELECT count(*) INTO v_pending_after FROM public.get_payments_without_nfse(v_clinic, v_year, v_month);
+    IF v_pending_after <> v_pending_before - 1 THEN
+      RAISE EXCEPTION 'FALHA: com o par substituída+emitida o pagamento voltou à pendência (% → %)',
+        v_pending_before, v_pending_after;
+    END IF;
+
+    -- ------------------------------------------------------------
+    -- 8c) Segurança: sem EXECUTE para PUBLIC/anon; só membro da clínica
+    -- ------------------------------------------------------------
+    FOREACH v_fn IN ARRAY ARRAY['public.get_payments_without_nfse(uuid,int,int)',
+                                'public.get_accountant_checklist(uuid,int,int)',
+                                'public.get_nfse_report_by_dentist(uuid,int,int)'] LOOP
+      IF has_function_privilege('anon', v_fn, 'execute') THEN
+        RAISE EXCEPTION 'FALHA: anon tem EXECUTE em %', v_fn;
+      END IF;
+      IF has_function_privilege('public'::name, v_fn, 'execute') THEN
+        RAISE EXCEPTION 'FALHA: PUBLIC tem EXECUTE em %', v_fn;
+      END IF;
+      IF NOT has_function_privilege('authenticated', v_fn, 'execute') THEN
+        RAISE EXCEPTION 'FALHA: authenticated sem EXECUTE em %', v_fn;
+      END IF;
+    END LOOP;
+    -- membro ainda enxerga (as sondas acima já provam); não-membro e anônimo não
+    SELECT count(*) INTO v_cnt FROM public.get_nfse_report_by_dentist(v_clinic, v_year, v_month);
+    IF v_cnt = 0 THEN RAISE EXCEPTION 'FALHA: membro não vê o relatório por dentista'; END IF;
+    SELECT count(*) INTO v_cnt FROM public.get_payments_without_nfse(v_clinic, v_year, v_month);
+    IF v_cnt = 0 THEN RAISE EXCEPTION 'FALHA: membro não vê pagamentos sem NFS-e'; END IF;
+    PERFORM set_config('request.jwt.claim.sub', gen_random_uuid()::text, true);  -- não-membro
+    SELECT count(*) INTO v_cnt FROM public.get_nfse_report_by_dentist(v_clinic, v_year, v_month);
+    IF v_cnt <> 0 THEN RAISE EXCEPTION 'FALHA: não-membro leu o relatório por dentista de outra clínica'; END IF;
+    SELECT count(*) INTO v_cnt FROM public.get_payments_without_nfse(v_clinic, v_year, v_month);
+    IF v_cnt <> 0 THEN RAISE EXCEPTION 'FALHA: não-membro leu pagamentos sem NFS-e de outra clínica'; END IF;
+    v_failed := false;
+    BEGIN
+      PERFORM public.get_accountant_checklist(v_clinic, v_year, v_month);
+    EXCEPTION WHEN OTHERS THEN v_failed := true;
+    END;
+    IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: não-membro leu o checklist de outra clínica'; END IF;
+    PERFORM set_config('request.jwt.claim.sub', '', true);  -- anônimo (auth.uid() nulo)
+    SELECT count(*) INTO v_cnt FROM public.get_nfse_report_by_dentist(v_clinic, v_year, v_month);
+    IF v_cnt <> 0 THEN RAISE EXCEPTION 'FALHA: auth.uid() nulo leu o relatório por dentista'; END IF;
+    SELECT count(*) INTO v_cnt FROM public.get_payments_without_nfse(v_clinic, v_year, v_month);
+    IF v_cnt <> 0 THEN RAISE EXCEPTION 'FALHA: auth.uid() nulo leu pagamentos sem NFS-e'; END IF;
+    PERFORM set_config('request.jwt.claim.sub', v_user::text, true);
   END IF;
 
   RAISE NOTICE 'NFS-e check OK';
