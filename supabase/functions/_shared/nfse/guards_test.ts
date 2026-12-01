@@ -1,4 +1,4 @@
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { auditMeta, certExpired } from "./guards.ts";
 
 const NOW = new Date("2026-12-01T15:00:00Z");
@@ -23,4 +23,11 @@ Deno.test("auditMeta: usa meta quando há; senão o status", () => {
 Deno.test('auditMeta inclui net_error quando houver', () => {
   const m = auditMeta({ ok: false, status: 0, kind: 'network', codes: [], meta: { httpStatus: 0, responseKeys: [], netError: 'TypeError: x' } });
   assertEquals(m, { http_status: 0, response_keys: [], net_error: 'TypeError: x' });
+});
+
+Deno.test('auditMeta inclui kind e códigos (só os códigos, nunca a mensagem) em falhas', () => {
+  const m = auditMeta({ ok: false, status: 0, kind: 'client_config', codes: [{ code: 'RELAY_401', message: 'segredo?' }], meta: { httpStatus: 0, responseKeys: [] } });
+  assertEquals(m.kind, 'client_config');
+  assertEquals(m.codes, ['RELAY_401']);
+  assert(!JSON.stringify(m).includes('segredo'));
 });
