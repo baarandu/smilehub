@@ -1,15 +1,14 @@
 -- ============================================================
 -- REVERSÃO de 20261201_nfse_issuers.sql (rodar à mão no SQL Editor).
 --
--- Desfaz tudo: restaura as 3 funções SQL com o texto anterior (cópia exata
--- da última versão no repo + mesmos GRANTs), volta o CHECK de status e o
--- índice de número da nota, remove as colunas novas de nfse_documents e
--- dropa função/trigger/tabelas novas.
---
--- ATENÇÃO — SEGURANÇA: os 3 textos restaurados são os ANTIGOS e os GRANTs voltam
--- ao estado original de prod (EXECUTE para PUBLIC e anon). O relatório por
--- dentista antigo não verifica quem chama: reverter REABRE o acesso anônimo.
--- Usar só em emergência e refazer o REVOKE FROM PUBLIC, anon logo depois.
+-- Desfaz tudo: restaura as 3 funções SQL com o texto que estava em PRODUÇÃO
+-- antes desta migration (01/12/2026): get_payments_without_nfse e
+-- get_nfse_report_by_dentist de 20261201_1_rpc_clinic_check.sql (COM checagem
+-- de membro da clínica) e get_accountant_checklist de 20260709; GRANTs sem
+-- PUBLIC/anon (só authenticated e service_role), como ficou após
+-- 20261201_1 e 20261201_2. Volta o CHECK de status e o índice de número da
+-- nota, remove as colunas novas de nfse_documents e dropa função/trigger/
+-- tabelas novas. NÃO reabre nenhum acesso anônimo.
 --
 -- ATENÇÃO — perda de dados intencional:
 --   * notas com environment='test' (notas de teste da produção restrita) são
@@ -46,7 +45,7 @@ DROP TABLE IF EXISTS public.clinic_features;  -- leva policy e privilégios
 DROP FUNCTION IF EXISTS public.clinic_has_feature(uuid, text);
 
 -- 1) Funções consumidoras: texto anterior
--- 1.1) get_payments_without_nfse — de 20260709_exclude_patient_credit_from_nfse_pending.sql
+-- 1.1) get_payments_without_nfse — de 20261201_1_rpc_clinic_check.sql
 CREATE OR REPLACE FUNCTION public.get_payments_without_nfse(
   p_clinic_id uuid,
   p_year int,
@@ -75,6 +74,12 @@ AS $$
   FROM public.financial_transactions ft
   LEFT JOIN public.patients p ON p.id = ft.patient_id
   WHERE ft.clinic_id = p_clinic_id
+    -- Acesso: só membros da clínica (antes valia só para linhas com paciente)
+    AND EXISTS (
+      SELECT 1 FROM public.clinic_users cu
+      WHERE cu.clinic_id = p_clinic_id
+        AND cu.user_id = auth.uid()
+    )
     AND ft.type = 'income'
     AND ft.category IS DISTINCT FROM 'Crédito do Paciente'
     AND ft.date >= make_date(p_year, p_month, 1)
@@ -103,19 +108,11 @@ AS $$
           )
         )
     )
-    AND (
-      ft.patient_id IS NULL OR
-      EXISTS (
-        SELECT 1 FROM public.clinic_users cu
-        WHERE cu.clinic_id = p_clinic_id
-          AND cu.user_id = auth.uid()
-      )
-    )
   ORDER BY ft.date DESC;
 $$;
 
-REVOKE ALL ON FUNCTION public.get_payments_without_nfse(uuid, int, int) FROM PUBLIC, postgres, anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.get_payments_without_nfse(uuid, int, int) TO PUBLIC, postgres, anon, authenticated, service_role;
+REVOKE EXECUTE ON FUNCTION public.get_payments_without_nfse(uuid, int, int) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_payments_without_nfse(uuid, int, int) TO authenticated, service_role;
 
 -- 1.2) get_accountant_checklist — de 20260709_exclude_patient_credit_from_nfse_pending.sql
 CREATE OR REPLACE FUNCTION public.get_accountant_checklist(
@@ -296,10 +293,10 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.get_accountant_checklist(uuid, int, int) FROM PUBLIC, postgres, anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.get_accountant_checklist(uuid, int, int) TO PUBLIC, postgres, anon, authenticated, service_role;
+REVOKE EXECUTE ON FUNCTION public.get_accountant_checklist(uuid, int, int) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_accountant_checklist(uuid, int, int) TO authenticated, service_role;
 
--- 1.3) get_nfse_report_by_dentist — de 20260604_nfse_dentist_report.sql
+-- 1.3) get_nfse_report_by_dentist — de 20261201_1_rpc_clinic_check.sql
 CREATE OR REPLACE FUNCTION public.get_nfse_report_by_dentist(
   p_clinic_id  uuid,
   p_year       int,
@@ -328,6 +325,12 @@ AS $$
     FROM public.nfse_documents n
     LEFT JOIN public.patients p ON p.id = n.patient_id
     WHERE n.clinic_id = p_clinic_id
+      -- Acesso: só membros da clínica
+      AND EXISTS (
+        SELECT 1 FROM public.clinic_users cu
+        WHERE cu.clinic_id = p_clinic_id
+          AND cu.user_id = auth.uid()
+      )
       AND n.status != 'canceled'
       AND EXTRACT(YEAR FROM n.issue_date) = p_year
       AND (p_month IS NULL OR EXTRACT(MONTH FROM n.issue_date) = p_month)
@@ -355,8 +358,8 @@ AS $$
   ORDER BY total_service_value DESC;
 $$;
 
-REVOKE ALL ON FUNCTION public.get_nfse_report_by_dentist(uuid, int, int) FROM PUBLIC, postgres, anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.get_nfse_report_by_dentist(uuid, int, int) TO PUBLIC, postgres, anon, authenticated, service_role;
+REVOKE EXECUTE ON FUNCTION public.get_nfse_report_by_dentist(uuid, int, int) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_nfse_report_by_dentist(uuid, int, int) TO authenticated, service_role;
 
 -- 2) Função de reserva de DPS
 DROP FUNCTION IF EXISTS public.nfse_reserve_dps(uuid, text, uuid, text, text, text, text);

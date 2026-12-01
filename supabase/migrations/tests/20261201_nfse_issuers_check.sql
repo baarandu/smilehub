@@ -867,11 +867,13 @@ BEGIN
     END;
     IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: não-membro leu o checklist de outra clínica'; END IF;
     PERFORM set_config('request.jwt.claim.sub', '', true);  -- anônimo (auth.uid() nulo)
+    PERFORM set_config('request.jwt.claims', '', true);     -- auth.uid() do Supabase também lê daqui
     SELECT count(*) INTO v_cnt FROM public.get_nfse_report_by_dentist(v_clinic, v_year, v_month);
     IF v_cnt <> 0 THEN RAISE EXCEPTION 'FALHA: auth.uid() nulo leu o relatório por dentista'; END IF;
     SELECT count(*) INTO v_cnt FROM public.get_payments_without_nfse(v_clinic, v_year, v_month);
     IF v_cnt <> 0 THEN RAISE EXCEPTION 'FALHA: auth.uid() nulo leu pagamentos sem NFS-e'; END IF;
     PERFORM set_config('request.jwt.claim.sub', v_user::text, true);
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user, 'role', 'authenticated')::text, true);
   END IF;
 
   RAISE NOTICE 'NFS-e check OK';
