@@ -1,0 +1,4 @@
+Fonte: https://www.gov.br/nfse/pt-br/biblioteca/documentacao-tecnica/documentacao-atual/esquemas-xsd-v1.01-20260209.zip
+Baixado em: 2026-12-01 (pasta Schemas/1.01)
+sha256 do zip: e7935cbd9470527c6cc32984c1b2263e614183bf0139ce2733eaaed2de9a8072
+PATCH LOCAL: tiposSimples_v1.01.xsd linha 161 (TSSerieDPS) — pattern "^0{0,4}\d{1,5}$" trocado por "0{0,4}\d{1,5}". Em XSD ^ e $ são literais (patterns já são ancorados), então o original rejeita qualquer série no xmllint.
