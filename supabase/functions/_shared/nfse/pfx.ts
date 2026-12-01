@@ -1,5 +1,5 @@
 // Converte .pfx (A1 ICP-Brasil) em PEM e extrai o documento do titular (OtherName, com fallback ao CN).
-// @deno-types="npm:@types/node-forge@1.3.11"
+// @deno-types="npm:@types/node-forge@1.3.14"
 import forge from "node-forge";
 
 export type CertBundle = {

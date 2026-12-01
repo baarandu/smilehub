@@ -1,6 +1,6 @@
 // Gera em tempo de teste um certificado AUTOASSINADO (nada real, nada versionado).
 // Só deve ser importado por testes.
-// @deno-types="npm:@types/node-forge@1.3.11"
+// @deno-types="npm:@types/node-forge@1.3.14"
 import forge from "node-forge";
 
 export const FIXTURE_PASSWORD = "teste123";
