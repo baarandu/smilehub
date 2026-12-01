@@ -1,0 +1,7 @@
+{
+  "imports": {
+    "xml-crypto": "npm:xml-crypto@6.4.0",
+    "@xmldom/xmldom": "npm:@xmldom/xmldom@0.9.12",
+    "@std/encoding": "jsr:@std/encoding@1.0.11"
+  }
+}

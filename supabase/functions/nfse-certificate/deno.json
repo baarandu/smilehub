@@ -1,0 +1,6 @@
+{
+  "imports": {
+    "node-forge": "npm:node-forge@1.4.4",
+    "@std/encoding": "jsr:@std/encoding@1.0.11"
+  }
+}
