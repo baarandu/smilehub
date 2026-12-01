@@ -31,21 +31,28 @@ export function baseUrl(env: NfseEnv): string {
  */
 export type ApiMeta = { httpStatus: number; responseKeys: string[]; netError?: string };
 
-// Motivo técnico de um erro de rede, seguro para auditoria: sem blocos PEM, sem trechos base64 longos.
+// Texto seguro para auditoria: sem blocos PEM, sem trechos base64 longos, ≤ 300 caracteres.
+// (O relé da Vercel, api/_lib/nfseRelayCore.ts, aplica o mesmo saneamento: manter em sincronia.)
+function sanitizeNetText(msg: string): string {
+  return msg
+    .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, '[pem]')
+    .replace(/-----BEGIN[\s\S]*/g, '[pem]')
+    .replace(/[A-Za-z0-9+/=]{40,}/g, '[b64]')
+    .slice(0, 300);
+}
+
+// Motivo técnico de um erro de rede, seguro para auditoria.
 function safeNetError(e: unknown): string {
   const err = e as { name?: string; message?: string; cause?: { message?: string } };
   let msg = `${err?.name ?? 'Error'}: ${err?.message ?? String(e)}`;
   if (err?.cause?.message) msg += ` | cause: ${err.cause.message}`;
-  msg = msg
-    .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, '[pem]')
-    .replace(/-----BEGIN[\s\S]*/g, '[pem]')
-    .replace(/[A-Za-z0-9+/=]{40,}/g, '[b64]');
-  return msg.slice(0, 300);
+  return sanitizeNetText(msg);
 }
 
 /**
  * Failure kinds:
- * - client_config: falha LOCAL ao montar o cliente mTLS; nada foi enviado (status 0, código CLIENT_CONFIG).
+ * - client_config: falha LOCAL ao montar o cliente mTLS (código CLIENT_CONFIG) ou o relé recusou o pedido
+ *   antes de chamar o governo (401/400/413/500 do relé -> código RELAY_<status>); nada foi enviado, status 0.
  * - timeout, network, uncertain: the request MAY have arrived; reconcile via
  *   HEAD/GET /dps before any retry. status is 0 for timeout/network.
  * - unavailable (HTTP 503/429): not processed; retry later honoring retryAfterSeconds.
@@ -78,7 +85,32 @@ export type NfseClientOpts = {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   createHttpClientImpl?: CreateHttpClient;
+  /**
+   * Relé mTLS na Vercel (api/nfse-relay.ts). undefined: usa NFSE_RELAY_URL + NFSE_RELAY_SECRET do ambiente
+   * quando as duas existem; null: desliga (mTLS direto do Deno). Com relé, fetchImpl é usado para chamar o relé.
+   */
+  relay?: { url: string; secret: string } | null;
 };
+
+/** Prazo edge -> relé (o relé limita relé -> governo a 25 s). */
+export const RELAY_TIMEOUT_MS = 40000;
+
+function relayFromEnv(): { url: string; secret: string } | null {
+  try {
+    const url = Deno.env.get('NFSE_RELAY_URL');
+    const secret = Deno.env.get('NFSE_RELAY_SECRET');
+    return url && secret ? { url, secret } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function hmacSha256Hex(secret: string, msg: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(msg)));
+  return Array.from(sig, (b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 // deno-lint-ignore no-explicit-any
 type CreateHttpClient = (o: { cert: string; key: string; http1: boolean; http2: boolean }) => any;
@@ -115,14 +147,13 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
   const timeoutMs = opts.timeoutMs ?? 30000;
   const base = baseUrl(opts.env);
 
-  async function request<T>(
-    method: string,
-    path: string,
-    body: unknown,
-    onOk: (status: number, parsed: unknown) => T,
-  ): Promise<ApiResult<T>> {
-    let res: Response;
-    let text = '';
+  const relay = opts.relay === undefined ? relayFromEnv() : opts.relay;
+
+  type Raw = { status: number; text: string; retryAfter: string | null };
+  type Fail = Extract<ApiResult<never>, { ok: false }>;
+
+  // Transporte direto: mTLS do Deno (Deno.createHttpClient, HTTP/1.1).
+  async function directTransport(method: string, url: string, body: unknown): Promise<Raw | Fail> {
     let mtls: { fetch: typeof fetch; close: () => void } | null = null;
     try {
       if (!opts.fetchImpl) {
@@ -130,13 +161,14 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
         mtls = mtlsFetch(opts.certPem, opts.keyPem, opts.createHttpClientImpl ?? (Deno as any).createHttpClient);
       }
       const doFetch = opts.fetchImpl ?? mtls!.fetch;
-      res = await doFetch(path.startsWith('https://') ? path : base + path, {
+      const res = await doFetch(url, {
         method,
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs),
       });
-      if (method !== 'HEAD') text = await res.text();
+      const text = method !== 'HEAD' ? await res.text() : '';
+      return { status: res.status, text, retryAfter: res.headers.get('retry-after') };
     } catch (e) {
       if (!opts.fetchImpl && !mtls) {
         // Falha ao criar o cliente mTLS (nada foi enviado): nunca propagar a mensagem original (pode conter PEM).
@@ -145,21 +177,90 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
           meta: { httpStatus: 0, responseKeys: [] },
         };
       }
-      const name = (e as { name?: string })?.name;
-      const kind = name === 'AbortError' || name === 'TimeoutError' ? 'timeout' : 'network';
-      return { ok: false, status: 0, kind, codes: [], meta: { httpStatus: 0, responseKeys: [], netError: safeNetError(e) } };
+      return netFail(e);
     } finally {
       try { mtls?.close(); } catch { /* ignore */ }
     }
+  }
+
+  function netFail(e: unknown): Fail {
+    const name = (e as { name?: string })?.name;
+    const kind = name === 'AbortError' || name === 'TimeoutError' ? 'timeout' : 'network';
+    return { ok: false, status: 0, kind, codes: [], meta: { httpStatus: 0, responseKeys: [], netError: safeNetError(e) } };
+  }
+
+  // Transporte relé: POST assinado (HMAC-SHA256 de `${ts}.${corpo}`) para o relé Node na Vercel, que faz o mTLS.
+  async function relayTransport(r: { url: string; secret: string }, method: string, url: string, body: unknown): Promise<Raw | Fail> {
+    const pedido: Record<string, unknown> = { url, method, certPem: opts.certPem, keyPem: opts.keyPem };
+    if (body !== undefined) pedido.body = JSON.stringify(body);
+    if (opts.timeoutMs !== undefined) pedido.timeoutMs = opts.timeoutMs;
+    const raw = JSON.stringify(pedido);
+    let status: number;
+    let text: string;
+    try {
+      const ts = String(Math.floor(Date.now() / 1000));
+      const sig = await hmacSha256Hex(r.secret, `${ts}.${raw}`);
+      const res = await (opts.fetchImpl ?? fetch)(r.url, {
+        method: 'POST',
+        // octet-stream: o relé precisa do corpo bruto para conferir o HMAC (a Vercel converteria JSON em objeto).
+        headers: { 'Content-Type': 'application/octet-stream', 'x-nfse-ts': ts, 'x-nfse-sig': sig },
+        body: raw,
+        signal: AbortSignal.timeout(RELAY_TIMEOUT_MS),
+      });
+      status = res.status;
+      text = await res.text();
+    } catch (e) {
+      // Incerto: o relé pode ter chamado o governo antes de a conexão cair.
+      return netFail(e);
+    }
+    const none: ApiMeta = { httpStatus: 0, responseKeys: [] };
+    if (status !== 200) {
+      // Relé recusou (assinatura, pedido inválido, corpo grande, sem configuração): nada foi ao governo.
+      return { ok: false, status: 0, kind: 'client_config', codes: [{ code: `RELAY_${status}`, message: '' }], meta: none };
+    }
+    let o: Record<string, unknown> | null = null;
+    try {
+      const p = JSON.parse(text);
+      if (p && typeof p === 'object' && !Array.isArray(p)) o = p as Record<string, unknown>;
+    } catch { /* abaixo */ }
+    const detail = typeof o?.detail === 'string' ? sanitizeNetText(o.detail) : undefined;
+    if (o?.error === 'timeout') {
+      return { ok: false, status: 0, kind: 'timeout', codes: [], meta: { ...none, ...(detail ? { netError: detail } : {}) } };
+    }
+    if (o?.error === 'network') {
+      return { ok: false, status: 0, kind: 'network', codes: [], meta: { ...none, ...(detail ? { netError: detail } : {}) } };
+    }
+    if (o?.error === 'response_too_large') {
+      return { ok: false, status: 0, kind: 'uncertain', codes: [{ code: 'RELAY_RESPONSE_TOO_LARGE', message: '' }], meta: none };
+    }
+    if (!o || typeof o.status !== 'number' || typeof o.body !== 'string') {
+      // Resposta do relé ilegível: não dá para saber se o governo recebeu -> reconciliar.
+      return { ok: false, status: 0, kind: 'uncertain', codes: [{ code: 'RELAY_BAD_RESPONSE', message: '' }], meta: none };
+    }
+    const h = (o.headers && typeof o.headers === 'object' ? o.headers : {}) as Record<string, unknown>;
+    const ra = h['retry-after'];
+    return { status: o.status, text: method === 'HEAD' ? '' : o.body, retryAfter: typeof ra === 'string' ? ra : null };
+  }
+
+  async function request<T>(
+    method: string,
+    path: string,
+    body: unknown,
+    onOk: (status: number, parsed: unknown) => T,
+  ): Promise<ApiResult<T>> {
+    const url = path.startsWith('https://') ? path : base + path;
+    const raw = relay ? await relayTransport(relay, method, url, body) : await directTransport(method, url, body);
+    if ('ok' in raw) return raw;
+    const { text } = raw;
     let parsed: unknown = undefined;
     if (text) { try { parsed = JSON.parse(text); } catch { /* corpo não-JSON */ } }
-    const s = res.status;
+    const s = raw.status;
     const meta: ApiMeta = { httpStatus: s, responseKeys: topLevelKeys(parsed) };
     if (s >= 200 && s < 300) return { ok: true, status: s, data: onOk(s, parsed), meta };
     if (s === 401 || s === 403) return { ok: false, status: s, kind: 'auth', codes: parseErrorBody(parsed), meta };
     const codes = parseErrorBody(parsed);
     if (s === 503 || s === 429) {
-      const ra = retryAfter(res.headers.get('retry-after'));
+      const ra = retryAfter(raw.retryAfter);
       return {
         ok: false, status: s, kind: 'unavailable', codes: s === 429 ? codes : [], meta,
         ...(ra === undefined ? {} : { retryAfterSeconds: ra }),

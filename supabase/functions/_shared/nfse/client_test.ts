@@ -248,3 +248,196 @@ Deno.test('cliente mTLS força HTTP/1.1 (a Sefin/IIS recusa HTTP/2 com certifica
   assertEquals(seenOpts?.cert, 'CERT');
   assertEquals(seenOpts?.key, 'KEY');
 });
+
+// ---------------------------------------------------------------------------
+// Transporte "relay" (Task 11): relé mTLS na Vercel (Node/OpenSSL), assinado com HMAC-SHA256.
+// ---------------------------------------------------------------------------
+const RELAY = { url: 'https://relay.example.test/api/nfse-relay', secret: 'RELAY-SECRET' };
+const mkRelay = (fetchImpl: typeof fetch, env: 'test' | 'production' = 'test') =>
+  createNfseClient({ env, certPem: 'CERT-PEM', keyPem: 'KEY-PEM', fetchImpl, relay: RELAY });
+const relayOk = (status: number, body = '', headers: Record<string, string> = {}) =>
+  json({ status, headers, body }, 200);
+
+async function hmacHex(secret: string, msg: string): Promise<string> {
+  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(msg)));
+  return Array.from(sig, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+Deno.test('relay: POST assinado (HMAC-SHA256 de `${ts}.${corpo}`) com url/método/corpo/cert/chave', async () => {
+  const { calls, fetchImpl } = fake(() => relayOk(201, '{"chaveAcesso":"K1"}', { 'content-type': 'application/json' }));
+  const r = await mkRelay(fetchImpl).postDps('GZ');
+  assert(r.ok);
+  if (r.ok) assertEquals(r.data.chaveAcesso, 'K1');
+  assertEquals(calls.length, 1);
+  assertEquals(calls[0].url, RELAY.url);
+  assertEquals(calls[0].init?.method, 'POST');
+  assert(calls[0].init?.signal instanceof AbortSignal);
+  const h = new Headers(calls[0].init?.headers);
+  const ts = h.get('x-nfse-ts')!;
+  assert(/^\d+$/.test(ts));
+  assert(Math.abs(Number(ts) - Math.floor(Date.now() / 1000)) <= 5);
+  const raw = String(calls[0].init?.body);
+  assertEquals(h.get('x-nfse-sig'), await hmacHex(RELAY.secret, `${ts}.${raw}`));
+  assertEquals(h.get('content-type'), 'application/octet-stream');
+  const sent = JSON.parse(raw);
+  assertEquals(sent.url, 'https://sefin.producaorestrita.nfse.gov.br/SefinNacional/nfse');
+  assertEquals(sent.method, 'POST');
+  assertEquals(JSON.parse(sent.body), { dpsXmlGZipB64: 'GZ' });
+  assertEquals(sent.certPem, 'CERT-PEM');
+  assertEquals(sent.keyPem, 'KEY-PEM');
+});
+
+Deno.test('relay: GET/HEAD sem corpo; convênio vai para o host ADN', async () => {
+  const a = fake(() => relayOk(200, '{"x":1}'));
+  const g = await mkRelay(a.fetchImpl).getConvenio('5002704');
+  assert(g.ok);
+  const sa = JSON.parse(String(a.calls[0].init?.body));
+  assertEquals(sa.url, 'https://adn.producaorestrita.nfse.gov.br/parametrizacao/5002704/convenio');
+  assertEquals(sa.method, 'GET');
+  assertEquals('body' in sa, false);
+  const b = fake(() => relayOk(404));
+  const h = await mkRelay(b.fetchImpl).headDps('D1');
+  assert(h.ok && h.data.exists === false);
+  assertEquals(JSON.parse(String(b.calls[0].init?.body)).method, 'HEAD');
+});
+
+Deno.test('relay: mesmo mapeamento de status/corpo/retry-after/meta do transporte direto', async () => {
+  const rej = await mkRelay(fake(() => relayOk(400, JSON.stringify({ erros: [{ Codigo: 'E1200', Descricao: 'cert' }] }))).fetchImpl).postDps('GZ');
+  assert(!rej.ok);
+  if (!rej.ok) {
+    assertEquals(rej.kind, 'rejected');
+    assertEquals(rej.status, 400);
+    assertEquals(rej.codes, [{ code: 'E1200', message: 'cert' }]);
+    assertEquals(rej.meta, { httpStatus: 400, responseKeys: ['erros'] });
+  }
+  const un = await mkRelay(fake(() => relayOk(503, '', { 'retry-after': '30' })).fetchImpl).postDps('GZ');
+  assert(!un.ok);
+  if (!un.ok) { assertEquals(un.kind, 'unavailable'); assertEquals(un.retryAfterSeconds, 30); }
+  const au = await mkRelay(fake(() => relayOk(403)).fetchImpl).postDps('GZ');
+  assert(!au.ok);
+  if (!au.ok) assertEquals(au.kind, 'auth');
+  const gw = await mkRelay(fake(() => relayOk(502, '<html>')).fetchImpl).postDps('GZ');
+  assert(!gw.ok);
+  if (!gw.ok) { assertEquals(gw.kind, 'uncertain'); assertEquals(gw.codes, [{ code: 'HTTP_502', message: '' }]); }
+  const redir = await mkRelay(fake(() => relayOk(302)).fetchImpl).postDps('GZ');
+  assert(!redir.ok);
+  if (!redir.ok) assertEquals(redir.kind, 'rejected');
+});
+
+Deno.test('relay: {error:timeout} -> timeout; {error:network} -> network com netError=detail; too_large -> uncertain', async () => {
+  const t = await mkRelay(fake(() => json({ error: 'timeout', detail: 'TimeoutError: upstream timeout' })).fetchImpl).postDps('GZ');
+  assert(!t.ok);
+  if (!t.ok) { assertEquals(t.kind, 'timeout'); assertEquals(t.status, 0); }
+  const n = await mkRelay(fake(() => json({ error: 'network', detail: 'Error: socket hang up' })).fetchImpl).postDps('GZ');
+  assert(!n.ok);
+  if (!n.ok) {
+    assertEquals(n.kind, 'network');
+    assertEquals(n.status, 0);
+    assertEquals(n.meta, { httpStatus: 0, responseKeys: [], netError: 'Error: socket hang up' });
+  }
+  const big = await mkRelay(fake(() => json({ error: 'response_too_large' })).fetchImpl).postDps('GZ');
+  assert(!big.ok);
+  if (!big.ok) { assertEquals(big.kind, 'uncertain'); assertEquals(big.status, 0); }
+  // resposta 200 do relé com formato desconhecido: não dá para saber se o governo recebeu -> uncertain
+  const odd = await mkRelay(fake(() => new Response('<html>', { status: 200 })).fetchImpl).postDps('GZ');
+  assert(!odd.ok);
+  if (!odd.ok) assertEquals(odd.kind, 'uncertain');
+});
+
+Deno.test('relay: 401/400/413/500 do relé -> client_config RELAY_<status> (nada foi ao governo)', async () => {
+  for (const s of [401, 400, 413, 500]) {
+    const r = await mkRelay(fake(() => json({ code: 'x' }, s)).fetchImpl).postDps('GZ');
+    assert(!r.ok);
+    if (!r.ok) {
+      assertEquals(r.kind, 'client_config');
+      assertEquals(r.status, 0);
+      assertEquals(r.codes.map((c) => c.code), [`RELAY_${s}`]);
+      assertEquals(r.meta, { httpStatus: 0, responseKeys: [] });
+    }
+  }
+});
+
+Deno.test('relay: falha ao alcançar o relé -> network/timeout com netError saneado', async () => {
+  const pem = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n-----END PRIVATE KEY-----';
+  const n = await mkRelay((() => Promise.reject(new TypeError(`conn refused ${pem}`))) as typeof fetch).postDps('GZ');
+  assert(!n.ok);
+  if (!n.ok) {
+    assertEquals(n.kind, 'network');
+    const ne = n.meta?.netError ?? '';
+    assert(ne.startsWith('TypeError: conn refused'), ne);
+    assert(!ne.includes('BEGIN') && !ne.includes('MIIEvQ'), ne);
+  }
+  for (const name of ['AbortError', 'TimeoutError']) {
+    const t = await mkRelay((() => Promise.reject(new DOMException('t', name))) as typeof fetch).postDps('GZ');
+    assert(!t.ok);
+    if (!t.ok) assertEquals(t.kind, 'timeout');
+  }
+});
+
+Deno.test('relay: netError vindo do relé é re-saneado', async () => {
+  const detail = `Error: x -----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE----- ${'B'.repeat(60)} ${'y'.repeat(400)}`;
+  const r = await mkRelay(fake(() => json({ error: 'network', detail })).fetchImpl).postDps('GZ');
+  const ne = (r as { meta?: { netError?: string } }).meta?.netError ?? '';
+  assert(!ne.includes('BEGIN') && !ne.includes('B'.repeat(60)), ne);
+  assert(ne.length <= 300);
+});
+
+Deno.test('relay: usado quando NFSE_RELAY_URL e NFSE_RELAY_SECRET existem; senão mTLS direto', async () => {
+  const prevU = Deno.env.get('NFSE_RELAY_URL');
+  const prevS = Deno.env.get('NFSE_RELAY_SECRET');
+  try {
+    Deno.env.set('NFSE_RELAY_URL', RELAY.url);
+    Deno.env.set('NFSE_RELAY_SECRET', RELAY.secret);
+    const a = fake(() => relayOk(200, '{}'));
+    await createNfseClient({ env: 'test', certPem: 'C', keyPem: 'K', fetchImpl: a.fetchImpl }).getDps('D1');
+    assertEquals(a.calls[0].url, RELAY.url);
+    assert(new Headers(a.calls[0].init?.headers).has('x-nfse-sig'));
+
+    // só uma das variáveis -> mTLS direto (aqui: fetchImpl chamado direto na Sefin)
+    Deno.env.delete('NFSE_RELAY_SECRET');
+    const b = fake(() => json({}));
+    await createNfseClient({ env: 'test', certPem: 'C', keyPem: 'K', fetchImpl: b.fetchImpl }).getDps('D1');
+    assert(b.calls[0].url.startsWith('https://sefin.producaorestrita.nfse.gov.br/'));
+
+    // relay: null desliga explicitamente, mesmo com as variáveis
+    Deno.env.set('NFSE_RELAY_SECRET', RELAY.secret);
+    let created = false;
+    const c = createNfseClient({
+      env: 'test', certPem: 'C', keyPem: 'K', relay: null,
+      createHttpClientImpl: () => { created = true; throw new Error('x'); },
+    });
+    const rc = await c.getDps('D1');
+    assert(created);
+    assert(!rc.ok && rc.kind === 'client_config');
+
+    // com relé, o cliente mTLS do Deno nunca é criado
+    let created2 = false;
+    const d = fake(() => relayOk(200, '{}'));
+    await createNfseClient({
+      env: 'test', certPem: 'C', keyPem: 'K', fetchImpl: d.fetchImpl,
+      createHttpClientImpl: () => { created2 = true; return { close() {} }; },
+    }).getDps('D1');
+    assertEquals(created2, false);
+  } finally {
+    if (prevU === undefined) Deno.env.delete('NFSE_RELAY_URL'); else Deno.env.set('NFSE_RELAY_URL', prevU);
+    if (prevS === undefined) Deno.env.delete('NFSE_RELAY_SECRET'); else Deno.env.set('NFSE_RELAY_SECRET', prevS);
+  }
+});
+
+Deno.test('relay: nenhum console.* recebe corpo, PEM, segredo ou cabeçalhos', async () => {
+  const names = ['log', 'error', 'warn', 'info', 'debug'] as const;
+  const seen: string[] = [];
+  const orig = names.map((n) => console[n]);
+  names.forEach((n) => { console[n] = (...a: unknown[]) => { seen.push(a.map(String).join(' ')); }; });
+  try {
+    await mkRelay(fake(() => relayOk(201, '{"chaveAcesso":"SEGREDO_RESP"}')).fetchImpl).postDps('dpsXmlGZipB64-SECRET');
+    await mkRelay(fake(() => json({ error: 'network', detail: 'SEGREDO_RESP' })).fetchImpl).postDps('GZ');
+    await mkRelay(fake(() => json({ code: 'unauthorized' }, 401)).fetchImpl).postDps('GZ');
+    await mkRelay((() => Promise.reject(new TypeError('x'))) as typeof fetch).postDps('GZ');
+  } finally {
+    names.forEach((n, i) => { console[n] = orig[i]; });
+  }
+  const all = seen.join('\n');
+  for (const s of ['dpsXmlGZipB64', 'SECRET', 'SEGREDO_RESP', 'CERT-PEM', 'KEY-PEM', 'x-nfse-sig']) assert(!all.includes(s), s);
+});
