@@ -7,10 +7,11 @@
 --     (se alguma vier false, o app quebra nessa tela — avisar)
 -- =====================================================================
 
--- 1) executáveis sem login (deve vir vazio)
+-- 1) executáveis sem login (deve vir vazio; check_login_lockout é a exceção intencional)
 SELECT p.oid::regprocedure AS funcao
 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 WHERE n.nspname = 'public' AND p.prosecdef
+  AND p.proname <> 'check_login_lockout'
   AND (has_function_privilege('anon', p.oid, 'EXECUTE')
        OR has_function_privilege('public', p.oid, 'EXECUTE'))
 ORDER BY 1;

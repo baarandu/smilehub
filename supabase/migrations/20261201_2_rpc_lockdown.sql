@@ -47,6 +47,12 @@ BEGIN
   END LOOP;
 END $$;
 
+-- ---------- Exceção: precisa rodar ANTES do login ----------
+-- check_login_lockout só LÊ o estado de bloqueio de um e-mail e foi liberada
+-- para anon de propósito (20260414_login_rate_limit.sql). Sem ela a checagem
+-- de bloqueio antes do login falha silenciosamente (o app é fail-open).
+GRANT EXECUTE ON FUNCTION public.check_login_lockout(text) TO anon;
+
 -- ---------- PARTE 2: só servidor ----------
 DO $$
 DECLARE
