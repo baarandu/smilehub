@@ -61,6 +61,19 @@ function readOtherNames(cert: forge.pki.Certificate): Map<string, string> {
   return out;
 }
 
+// true se os bytes formam um DER bem formado cuja raiz é SEQUENCE (forma de um PFX).
+// Usado para separar "arquivo inválido" (não conta tentativa) de "senha errada".
+export function isPkcs12Der(pfx: Uint8Array): boolean {
+  if (pfx.length === 0) return false;
+  try {
+    const root = forge.asn1.fromDer(toBinaryString(pfx));
+    return root.tagClass === forge.asn1.Class.UNIVERSAL && root.type === forge.asn1.Type.SEQUENCE &&
+      Array.isArray(root.value);
+  } catch {
+    return false;
+  }
+}
+
 export function parsePfx(pfx: Uint8Array, password: string): CertBundle {
   const p12 = forge.pkcs12.pkcs12FromAsn1(forge.asn1.fromDer(toBinaryString(pfx)), password);
   const oids = forge.pki.oids;

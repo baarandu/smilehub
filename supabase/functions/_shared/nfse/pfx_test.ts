@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertThrows } from "@std/assert";
-import { assertCertUsable, CertError, certMatchesIssuer, parsePfx } from "./pfx.ts";
+import { assertCertUsable, CertError, certMatchesIssuer, isPkcs12Der, parsePfx } from "./pfx.ts";
 import { makeTestCert } from "./testing/fixtures.ts";
 
 const NOW = new Date();
@@ -87,4 +87,14 @@ Deno.test("certMatchesIssuer segue a regra do spec §6.1.3", async () => {
   assert(certMatchesIssuer(ecnpj, pfae("11144477735")));
   assert(certMatchesIssuer(ecpf, { document: "12345678909", person_kind: "pf", holder_cpf: null }));
   assert(!certMatchesIssuer(ecpf, { document: "11144477735", person_kind: "pf", holder_cpf: null }));
+});
+
+Deno.test("isPkcs12Der distingue arquivo malformado de pfx com senha errada", async () => {
+  const fx = await makeTestCert({ cn: "X", cnpj: "12345678000195" });
+  assert(isPkcs12Der(fx.pfx)); // estrutura válida: falha de parse = senha errada
+  assertEquals(isPkcs12Der(new TextEncoder().encode("não sou um pfx")), false);
+  assertEquals(isPkcs12Der(new Uint8Array(0)), false);
+  assertEquals(isPkcs12Der(fx.pfx.subarray(0, fx.pfx.length - 10)), false); // truncado
+  // DER válido mas não SEQUENCE (INTEGER 5)
+  assertEquals(isPkcs12Der(Uint8Array.of(0x02, 0x01, 0x05)), false);
 });
