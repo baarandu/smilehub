@@ -95,6 +95,15 @@ export type NfseClientOpts = {
 /** Prazo edge -> relé (o relé limita relé -> governo a 25 s). */
 export const RELAY_TIMEOUT_MS = 40000;
 
+// Recusas que o relé (api/_lib/nfseRelayCore.ts) devolve ANTES de chamar o governo.
+const RELAY_REFUSALS: Record<number, string> = {
+  400: 'bad_request',
+  401: 'unauthorized',
+  405: 'method_not_allowed',
+  413: 'too_large',
+  500: 'not_configured',
+};
+
 function relayFromEnv(): { url: string; secret: string } | null {
   try {
     const url = Deno.env.get('NFSE_RELAY_URL');
@@ -215,8 +224,15 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
     }
     const none: ApiMeta = { httpStatus: 0, responseKeys: [] };
     if (status !== 200) {
-      // Relé recusou (assinatura, pedido inválido, corpo grande, sem configuração): nada foi ao governo.
-      return { ok: false, status: 0, kind: 'client_config', codes: [{ code: `RELAY_${status}`, message: '' }], meta: none };
+      // Só as recusas JSON do próprio relé (status + code conhecidos) garantem que nada foi ao governo.
+      // Qualquer outro status (500/502/504 da plataforma, timeout da função etc.) pode ter ocorrido
+      // depois de a Sefin receber a DPS: incerto, reconciliar — nunca tratar como rejeitada.
+      let code: unknown;
+      try { code = (JSON.parse(text) as Record<string, unknown>)?.code; } catch { /* abaixo */ }
+      if (RELAY_REFUSALS[status] !== undefined && RELAY_REFUSALS[status] === code) {
+        return { ok: false, status: 0, kind: 'client_config', codes: [{ code: `RELAY_${status}`, message: '' }], meta: none };
+      }
+      return { ok: false, status: 0, kind: 'uncertain', codes: [{ code: `RELAY_HTTP_${status}`, message: '' }], meta: none };
     }
     let o: Record<string, unknown> | null = null;
     try {

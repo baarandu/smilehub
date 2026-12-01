@@ -345,9 +345,10 @@ Deno.test('relay: {error:timeout} -> timeout; {error:network} -> network com net
   if (!odd.ok) assertEquals(odd.kind, 'uncertain');
 });
 
-Deno.test('relay: 401/400/413/500 do relé -> client_config RELAY_<status> (nada foi ao governo)', async () => {
-  for (const s of [401, 400, 413, 500]) {
-    const r = await mkRelay(fake(() => json({ code: 'x' }, s)).fetchImpl).postDps('GZ');
+Deno.test('relay: recusas JSON do próprio relé -> client_config RELAY_<status> (nada foi ao governo)', async () => {
+  const own: [number, string][] = [[401, 'unauthorized'], [400, 'bad_request'], [413, 'too_large'], [500, 'not_configured'], [405, 'method_not_allowed']];
+  for (const [s, code] of own) {
+    const r = await mkRelay(fake(() => json({ code }, s)).fetchImpl).postDps('GZ');
     assert(!r.ok);
     if (!r.ok) {
       assertEquals(r.kind, 'client_config');
@@ -440,4 +441,19 @@ Deno.test('relay: nenhum console.* recebe corpo, PEM, segredo ou cabeçalhos', a
   }
   const all = seen.join('\n');
   for (const s of ['dpsXmlGZipB64', 'SECRET', 'SEGREDO_RESP', 'CERT-PEM', 'KEY-PEM', 'x-nfse-sig']) assert(!all.includes(s), s);
+});
+
+Deno.test('relay: status != 200 que não é recusa do relé (500/502/504 da plataforma, HTML, code desconhecido) -> uncertain', async () => {
+  const cases: (() => Response)[] = [
+    () => new Response('An error occurred', { status: 500 }),
+    () => new Response('<html>Bad Gateway</html>', { status: 502 }),
+    () => new Response('FUNCTION_INVOCATION_TIMEOUT', { status: 504 }),
+    () => json({ code: 'x' }, 500),
+    () => json({ code: 'unauthorized' }, 502),
+  ];
+  for (const mk of cases) {
+    const r = await mkRelay(fake(mk).fetchImpl).postDps('GZ');
+    assert(!r.ok);
+    if (!r.ok) assertEquals(r.kind, 'uncertain');
+  }
 });
