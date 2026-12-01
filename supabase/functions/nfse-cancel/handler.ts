@@ -1,0 +1,158 @@
+// Cancela NFS-e de TESTE (produção restrita) com o evento e101101.
+// Lógica com dependências injetáveis; index.ts só liga serve + CORS.
+// Nunca devolve nem loga XML, PEM, corpo de resposta ou mensagem de exceção.
+import { createLogger } from "../_shared/logger.ts";
+import { friendlyMessage } from "../_shared/nfse/errors.ts";
+import type { NfseClient } from "../_shared/nfse/client.ts";
+import { buildCancelEventXml, EventoInputError, validJustificativa } from "../_shared/nfse/evento.ts";
+import { signXml } from "../_shared/nfse/sign.ts";
+import { packXml } from "../_shared/nfse/pack.ts";
+import { IssuerAccessError, loadIssuerContext, NoCertificateError } from "../_shared/nfse/issuerContext.ts";
+
+export type Deps = {
+  // deno-lint-ignore no-explicit-any
+  supabase: any; // client service role
+  keyB64: string;
+  makeClient: (o: { env: "test"; certPem: string; keyPem: string }) => NfseClient;
+  now?: () => Date;
+};
+
+const FN = "nfse-cancel";
+
+function json(status: number, body: Record<string, unknown>): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+}
+const internal = () => json(500, { code: "internal_error" });
+const forbidden = () => json(403, { code: "forbidden" });
+
+export async function handler(req: Request, deps: Deps): Promise<Response> {
+  const log = createLogger(FN, req);
+  const { supabase } = deps;
+  const clock = deps.now ?? (() => new Date());
+
+  if (req.method !== "POST") return json(405, { code: "method_not_allowed" });
+
+  try {
+    const auth = req.headers.get("Authorization") ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!token) return json(401, { code: "unauthorized" });
+    const { data: userData, error: userError } = await supabase.auth.getUser(token);
+    const user = userData?.user;
+    if (userError || !user) return json(401, { code: "unauthorized" });
+
+    if (!deps.keyB64) {
+      log.error("NFSE_CERT_KEY ausente");
+      return internal();
+    }
+
+    let raw: Record<string, unknown>;
+    try {
+      raw = await req.json();
+    } catch {
+      return json(400, { code: "bad_request" });
+    }
+    const documentId = raw?.document_id;
+    if (typeof documentId !== "string" || !documentId || typeof raw.justificativa !== "string") {
+      return json(400, { code: "bad_request" });
+    }
+    const motivo = raw.motivo === undefined ? "9" : raw.motivo;
+    if (motivo !== "1" && motivo !== "2" && motivo !== "9") return json(400, { code: "bad_request" });
+
+    const { data: doc, error: docError } = await supabase
+      .from("nfse_documents")
+      .select("id, clinic_id, issuer_id, environment, status, access_key")
+      .eq("id", documentId)
+      .maybeSingle();
+    if (docError) throw new Error("document_load_failed");
+    // Inexistente, manual (sem emissor), alheio ou sem papel: mesmo 403.
+    if (!doc || !doc.issuer_id) return forbidden();
+
+    let ctx;
+    try {
+      ctx = await loadIssuerContext(supabase, doc.issuer_id, user.id, deps.keyB64);
+    } catch (e) {
+      if (e instanceof IssuerAccessError) return forbidden();
+      if (e instanceof NoCertificateError) return json(400, { code: "no_certificate" });
+      throw new Error("context_failed");
+    }
+    const { issuer, certPem, keyPem } = ctx;
+    if (issuer.clinic_id !== doc.clinic_id) return forbidden();
+
+    if (doc.environment !== "test") return json(400, { code: "production_disabled" });
+    if (doc.status !== "issued" || typeof doc.access_key !== "string" || !doc.access_key) {
+      return json(400, { code: "not_cancelable" });
+    }
+
+    let justificativa: string;
+    try {
+      justificativa = validJustificativa(raw.justificativa);
+    } catch {
+      return json(400, { code: "invalid_justificativa" });
+    }
+
+    const audit = (outcome: string) =>
+      log.audit(supabase, {
+        action: "NFSE_TEST_CANCEL",
+        table_name: "nfse_documents",
+        record_id: doc.id,
+        user_id: user.id,
+        clinic_id: issuer.clinic_id,
+        details: { issuer_id: issuer.id, document_id: doc.id, outcome },
+      });
+
+    let packed: string;
+    try {
+      const xml = buildCancelEventXml({
+        chaveAcesso: doc.access_key,
+        cnpjOrCpf: { type: issuer.document_type as "cnpj" | "cpf", value: issuer.document },
+        environment: "test",
+        seq: 1,
+        motivo,
+        justificativa,
+        at: clock(),
+      });
+      packed = await packXml(signXml(xml, "infPedReg", keyPem, certPem));
+    } catch (e) {
+      if (e instanceof EventoInputError) return json(400, { code: "not_cancelable" });
+      throw new Error("build_failed");
+    }
+
+    const client = deps.makeClient({ env: "test", certPem, keyPem });
+    const r = await client.postEvento(doc.access_key, packed);
+
+    if (r.ok) {
+      const { error } = await supabase
+        .from("nfse_documents")
+        .update({ status: "canceled", canceled_at: clock().toISOString(), cancellation_reason: justificativa })
+        .eq("id", doc.id);
+      if (error) {
+        log.error("cancelamento registrado no governo mas não no banco", { document_id: doc.id, stage: "cancel_update_failed" });
+        throw new Error("cancel_update_failed");
+      }
+      audit("canceled");
+      return json(200, { document_id: doc.id, status: "canceled" });
+    }
+
+    if (r.kind === "auth") {
+      audit("certificate_rejected");
+      return json(400, { code: "certificate_rejected", message: friendlyMessage("E1200") });
+    }
+    if (r.kind === "rejected") {
+      audit("rejected");
+      return json(400, {
+        code: "cancel_rejected",
+        codes: r.codes.map((c) => ({ code: c.code, message: friendlyMessage(c.code) })),
+      });
+    }
+    // unavailable | timeout | network | uncertain: nota intacta. Em timeout/network/uncertain o evento
+    // pode ter sido registrado; uma nova tentativa pode voltar rejeitada por evento já existente.
+    audit("unavailable");
+    const out: Record<string, unknown> = { code: "government_unavailable" };
+    if (r.retryAfterSeconds !== undefined) out.retryAfterSeconds = r.retryAfterSeconds;
+    return json(503, out);
+  } catch (e) {
+    const stage = e instanceof Error && /^[a-z_]+$/.test(e.message) ? e.message : "unexpected";
+    log.error("falha no cancelamento de teste", { stage });
+    return internal();
+  }
+}
