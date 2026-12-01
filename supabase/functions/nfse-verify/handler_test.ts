@@ -321,3 +321,18 @@ Deno.test("401 sem token/inválido, 405 GET, 400 corpo ruim", async () => {
   assertEquals((await run(db, req({ token: "tok-admin", raw: "not json" }))).status, 400);
   assertEquals((await run(db, req({ token: "tok-admin", body: {} }))).status, 400);
 });
+
+Deno.test("loadIssuerForAdmin: admin ok; alheio, inexistente e não-admin lançam IssuerAccessError", async () => {
+  const { loadIssuerForAdmin, IssuerAccessError } = await import("../_shared/nfse/issuerContext.ts");
+  const db = await seed();
+  assertEquals((await loadIssuerForAdmin(db, ISSUER, ADMIN)).id, ISSUER);
+  for (const [id, u] of [[OTHER_ISSUER, ADMIN], ["nope", ADMIN], [ISSUER, SECRETARY]]) {
+    let err: unknown;
+    try {
+      await loadIssuerForAdmin(db, id, u);
+    } catch (e) {
+      err = e;
+    }
+    assert(err instanceof IssuerAccessError);
+  }
+});

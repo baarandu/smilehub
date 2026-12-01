@@ -4,6 +4,8 @@
 import { assertCertUsable, CertError, certMatchesIssuer, isPkcs12Der, parsePfx } from "../_shared/nfse/pfx.ts";
 import type { CertBundle } from "../_shared/nfse/pfx.ts";
 import { encryptCredential } from "../_shared/nfse/crypto.ts";
+import { IssuerAccessError, loadIssuerForAdmin } from "../_shared/nfse/issuerContext.ts";
+import type { IssuerRow } from "../_shared/nfse/issuerContext.ts";
 import { createLogger } from "../_shared/logger.ts";
 
 export type Deps = {
@@ -18,7 +20,6 @@ const MAX_FILE_BYTES = 50 * 1024;
 const MAX_BODY_BYTES = 200 * 1024;
 const ATTEMPT_WINDOW_MS = 15 * 60_000;
 const MAX_ATTEMPTS = 5;
-const ADMIN_ROLES = ["owner", "admin"];
 
 function json(status: number, body: Record<string, unknown>): Response {
   return new Response(JSON.stringify(body), {
@@ -69,22 +70,13 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
     }
 
     // 4) Emissor + papel owner/admin na clínica do emissor (inexistente ou alheio → mesmo 403)
-    const { data: issuer, error: issuerError } = await supabase
-      .from("nfse_issuers")
-      .select("id, clinic_id, document, document_type, person_kind, holder_cpf, status")
-      .eq("id", issuerId)
-      .maybeSingle();
-    if (issuerError || !issuer) return forbidden();
-
-    const { data: membership, error: memberError } = await supabase
-      .from("clinic_users")
-      .select("role, roles")
-      .eq("user_id", user.id)
-      .eq("clinic_id", issuer.clinic_id)
-      .maybeSingle();
-    if (memberError || !membership) return forbidden();
-    const roles: string[] = membership.roles || (membership.role ? [membership.role] : []);
-    if (!roles.some((r) => ADMIN_ROLES.includes(r))) return forbidden();
+    let issuer: IssuerRow;
+    try {
+      issuer = await loadIssuerForAdmin(supabase, issuerId, user.id);
+    } catch (e) {
+      if (e instanceof IssuerAccessError) return forbidden();
+      throw e;
+    }
 
     // 5) Arquivo: ≤ 50 KB e extensão .pfx/.p12
     if (!(file instanceof File)) return badFile();

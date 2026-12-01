@@ -22,25 +22,26 @@ export type IssuerRow = {
   city_ibge_code: string | null;
   document: string;
   document_type: string;
+  person_kind: "pj" | "pfae" | "pf";
+  holder_cpf: string | null;
   // deno-lint-ignore no-explicit-any
   [k: string]: any;
 };
 
 const ADMIN_ROLES = ["owner", "admin"];
 
-export async function loadIssuerContext(
+/** Carrega o emissor e exige owner/admin na clínica DO EMISSOR. Inexistente, alheio ou sem papel: mesmo erro. */
+export async function loadIssuerForAdmin(
   // deno-lint-ignore no-explicit-any
   supabase: any,
   issuerId: string,
   userId: string,
-  keyB64: string,
-): Promise<{ issuer: IssuerRow; certPem: string; keyPem: string }> {
+): Promise<IssuerRow> {
   const { data: issuer, error: issuerError } = await supabase
     .from("nfse_issuers")
     .select("*")
     .eq("id", issuerId)
     .maybeSingle();
-  // Inexistente ou de outra clínica: mesmo erro
   if (issuerError || !issuer) throw new IssuerAccessError();
 
   const { data: membership, error: memberError } = await supabase
@@ -52,7 +53,17 @@ export async function loadIssuerContext(
   if (memberError || !membership) throw new IssuerAccessError();
   const roles: string[] = membership.roles || (membership.role ? [membership.role] : []);
   if (!roles.some((r) => ADMIN_ROLES.includes(r))) throw new IssuerAccessError();
+  return issuer as IssuerRow;
+}
 
+export async function loadIssuerContext(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  issuerId: string,
+  userId: string,
+  keyB64: string,
+): Promise<{ issuer: IssuerRow; certPem: string; keyPem: string }> {
+  const issuer = await loadIssuerForAdmin(supabase, issuerId, userId);
   const { data: cred, error: credError } = await supabase
     .from("nfse_issuer_credentials")
     .select("key_ciphertext, key_iv, cert_chain_ciphertext, chain_iv")
@@ -63,5 +74,5 @@ export async function loadIssuerContext(
 
   const keyPem = await decryptCredential(cred.key_ciphertext, cred.key_iv, issuer.id, "key", keyB64);
   const certPem = await decryptCredential(cred.cert_chain_ciphertext, cred.chain_iv, issuer.id, "chain", keyB64);
-  return { issuer: issuer as IssuerRow, certPem, keyPem };
+  return { issuer, certPem, keyPem };
 }
