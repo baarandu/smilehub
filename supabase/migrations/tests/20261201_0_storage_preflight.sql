@@ -83,3 +83,25 @@ FROM storage.objects o
 WHERE o.bucket_id IN ('nfse-documents', 'accountant-submissions', 'expense-receipts')
 GROUP BY 1, 2
 ORDER BY 1, 3 DESC;
+
+-- =====================================================================
+-- G) TODOS os buckets do projeto (inclusive os criados pelo painel, que
+--    não aparecem nas migrations — ex.: patient-documents, clinic-files).
+--    Para cada um: se é público e quantos arquivos tem.
+--    Qualquer bucket com dados de paciente que seja público, ou cujas
+--    regras em G2 só testem bucket_id, precisa entrar nesta correção.
+-- =====================================================================
+SELECT b.id, b.public,
+       (SELECT count(*) FROM storage.objects o WHERE o.bucket_id = b.id) AS objetos
+FROM storage.buckets b
+ORDER BY b.public DESC, b.id;
+
+-- G2) todas as regras de storage.objects, com o bucket que cada uma cita.
+--     "so_bucket" = a regra só confere o nome do bucket (sem clínica/usuário).
+SELECT coalesce(substring(coalesce(qual,'') || coalesce(with_check,'') FROM $$bucket_id\s*=\s*'([^']+)'$$), '(nenhum)') AS bucket,
+       policyname, cmd, roles, permissive,
+       ((coalesce(qual,'') || coalesce(with_check,'')) !~* '(clinic|auth\.uid|owner|foldername|split_part|storage_path_in_user_clinic)') AS so_bucket,
+       qual, with_check
+FROM pg_policies
+WHERE schemaname = 'storage' AND tablename = 'objects'
+ORDER BY 1, policyname;
