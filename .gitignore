@@ -45,3 +45,8 @@ docs/*
 !docs/resposta-incidentes.md
 !docs/checklist-seguranca-features.md
 !docs/disaster-recovery.md
+
+# Certificados e chaves privadas: nunca versionar (NFS-e / A1)
+*.pfx
+*.p12
+*.key
