@@ -31,7 +31,7 @@ const NOTE_STATUS: Record<string, string> = {
 const UFS = ['AC','AL','AP','AM','BA','CE','DF','ES','GO','MA','MT','MS','MG','PA','PB','PR','PE','PI','RJ','RN','RS','RO','RR','SC','SP','SE','TO'];
 const digits = (s: string) => s.replace(/\D/g, '');
 
-interface FormState {
+export interface FormState {
   person_kind: NfsePersonKind;
   document: string;
   holder_cpf: string;
@@ -67,7 +67,18 @@ function fromIssuer(i: NfseIssuer): FormState {
 const REGIME_MAP: Record<string, string> = { simples: 'simples', lucro_presumido: 'presumido', lucro_real: 'real' };
 const ANEXO_MAP: Record<string, string> = { anexo_iii: 'III', anexo_v: 'V' };
 
-function toInput(f: FormState): NfseIssuerInput {
+const DEFAULT_REGIME: Record<NfsePersonKind, string> = {
+  pj: 'simples', pfae: 'pf_contribuinte', pf: 'pf_nao_contribuinte',
+};
+
+/** Troca o tipo de pessoa e reseta o regime para um válido no novo tipo (CHECK do banco: PJ só simples/mei/presumido/real). */
+export function applyPersonKind(f: FormState, kind: NfsePersonKind): FormState {
+  if (f.person_kind === kind) return f;
+  const tax_regime = DEFAULT_REGIME[kind];
+  return { ...f, person_kind: kind, tax_regime, simples_anexo: tax_regime === 'simples' ? f.simples_anexo : '' };
+}
+
+export function toInput(f: FormState): NfseIssuerInput {
   const isPf = f.person_kind === 'pf';
   const regime = f.person_kind === 'pfae' ? 'pf_contribuinte' : isPf ? 'pf_nao_contribuinte' : f.tax_regime;
   const rate = f.iss_rate.trim().replace(',', '.');
@@ -166,7 +177,7 @@ function NfseIssuerSettingsContent() {
         document: pj ? (profile.pj_cnpj ?? '') : '',
         holder_cpf: profile.pf_cpf ?? '',
         legal_name: profile.pj_razao_social ?? '',
-        tax_regime: REGIME_MAP[profile.pj_regime_tributario ?? ''] ?? f.tax_regime,
+        tax_regime: pj ? (REGIME_MAP[profile.pj_regime_tributario ?? ''] ?? DEFAULT_REGIME.pj) : DEFAULT_REGIME.pfae,
         simples_anexo: ANEXO_MAP[profile.simples_anexo as string] ?? '',
         address_uf: uf,
         city_ibge_code: (uf && findMunicipioCode(municipios, profile.pf_city ?? '', uf)) || '',
@@ -285,7 +296,7 @@ function NfseIssuerSettingsContent() {
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="space-y-1">
             <Label>Tipo de emissor</Label>
-            <Select value={form.person_kind} onValueChange={(v) => set('person_kind', v as NfsePersonKind)}>
+            <Select value={form.person_kind} onValueChange={(v) => setForm((f) => applyPersonKind(f, v as NfsePersonKind))}>
               <SelectTrigger aria-label="Tipo de emissor"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="pj">Empresa (CNPJ)</SelectItem>
