@@ -20,12 +20,19 @@ export function baseUrl(env: NfseEnv): string {
   return BASE_URLS[env];
 }
 
+/**
+ * Failure kinds:
+ * - timeout, network, uncertain: the request MAY have arrived; reconcile via
+ *   HEAD/GET /dps before any retry. status is 0 for timeout/network.
+ * - unavailable (HTTP 503): not processed.
+ * - rejected / auth: definitive answer from the server.
+ */
 export type ApiResult<T> =
   | { ok: true; status: number; data: T }
   | {
     ok: false;
     status: number;
-    kind: 'rejected' | 'timeout' | 'network' | 'auth' | 'unavailable';
+    kind: 'rejected' | 'timeout' | 'network' | 'auth' | 'unavailable' | 'uncertain';
     codes: ErrorCode[];
   };
 
@@ -43,12 +50,16 @@ export type NfseClientOpts = {
   keyPem: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  createHttpClientImpl?: CreateHttpClient;
 };
 
+// deno-lint-ignore no-explicit-any
+type CreateHttpClient = (o: { cert: string; key: string }) => any;
+
 // Fetch mTLS: um HttpClient por requisição, fechado por quem consome (close()).
-function mtlsFetch(certPem: string, keyPem: string): { fetch: typeof fetch; close: () => void } {
+function mtlsFetch(certPem: string, keyPem: string, create: CreateHttpClient): { fetch: typeof fetch; close: () => void } {
   // deno-lint-ignore no-explicit-any
-  const client = (Deno as any).createHttpClient({ cert: certPem, key: keyPem });
+  const client = create({ cert: certPem, key: keyPem }) as any;
   // deno-lint-ignore no-explicit-any
   return { fetch: ((i: any, init: any) => fetch(i, { ...init, client })) as typeof fetch, close: () => client.close?.() };
 }
@@ -65,9 +76,13 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
   ): Promise<ApiResult<T>> {
     let res: Response;
     let text = '';
-    const mtls = opts.fetchImpl ? null : mtlsFetch(opts.certPem, opts.keyPem);
-    const doFetch = opts.fetchImpl ?? mtls!.fetch;
+    let mtls: { fetch: typeof fetch; close: () => void } | null = null;
     try {
+      if (!opts.fetchImpl) {
+        // deno-lint-ignore no-explicit-any
+        mtls = mtlsFetch(opts.certPem, opts.keyPem, opts.createHttpClientImpl ?? (Deno as any).createHttpClient);
+      }
+      const doFetch = opts.fetchImpl ?? mtls!.fetch;
       res = await doFetch(base + path, {
         method,
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -76,6 +91,10 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
       });
       if (method !== 'HEAD') text = await res.text();
     } catch (e) {
+      if (!opts.fetchImpl && !mtls) {
+        // Falha ao criar o cliente mTLS: nunca propagar a mensagem original (pode conter PEM).
+        return { ok: false, status: 0, kind: 'network', codes: [{ code: 'CLIENT_CONFIG', message: '' }] };
+      }
       const name = (e as { name?: string })?.name;
       const kind = name === 'AbortError' || name === 'TimeoutError' ? 'timeout' : 'network';
       return { ok: false, status: 0, kind, codes: [] };
@@ -87,9 +106,13 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
     const s = res.status;
     if (s >= 200 && s < 300) return { ok: true, status: s, data: onOk(s, parsed) };
     if (s === 401 || s === 403) return { ok: false, status: s, kind: 'auth', codes: parseErrorBody(parsed) };
-    if (s === 502 || s === 503 || s === 504) return { ok: false, status: s, kind: 'unavailable', codes: [] };
+    if (s === 503) return { ok: false, status: s, kind: 'unavailable', codes: [] };
     const codes = parseErrorBody(parsed);
-    return { ok: false, status: s, kind: 'rejected', codes: codes.length ? codes : [{ code: `HTTP_${s}`, message: '' }] };
+    const http = [{ code: `HTTP_${s}`, message: '' }];
+    if (s >= 500 && (s === 502 || s === 504 || !codes.length)) {
+      return { ok: false, status: s, kind: 'uncertain', codes: s === 502 || s === 504 ? (codes.length ? codes : http) : http };
+    }
+    return { ok: false, status: s, kind: 'rejected', codes: codes.length ? codes : http };
   }
 
   const obj = (p: unknown) => (p && typeof p === 'object' ? p as Record<string, unknown> : {});

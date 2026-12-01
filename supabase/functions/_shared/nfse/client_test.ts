@@ -82,20 +82,39 @@ Deno.test('401/403 -> auth', async () => {
   }
 });
 
-Deno.test('502/503/504 -> unavailable; 500 -> rejected', async () => {
-  for (const s of [502, 503, 504]) {
+Deno.test('502/504 -> uncertain; 503 -> unavailable', async () => {
+  for (const [s, k] of [[502, 'uncertain'], [504, 'uncertain'], [503, 'unavailable']] as const) {
     const { fetchImpl } = fake(() => new Response('', { status: s }));
     const r = await mk(fetchImpl).postDps('GZ');
     assert(!r.ok);
-    if (!r.ok) assertEquals(r.kind, 'unavailable');
+    if (!r.ok) assertEquals(r.kind, k);
   }
-  const { fetchImpl } = fake(() => new Response('boom', { status: 500 }));
-  const r = await mk(fetchImpl).postDps('GZ');
+});
+
+Deno.test('500 com erros -> rejected; 500 ilegível -> uncertain HTTP_500', async () => {
+  const a = fake(() => json({ erros: [{ Codigo: 'E9', Descricao: 'x' }] }, 500));
+  const r = await mk(a.fetchImpl).postDps('GZ');
+  assert(!r.ok);
+  if (!r.ok) { assertEquals(r.kind, 'rejected'); assertEquals(r.codes, [{ code: 'E9', message: 'x' }]); }
+  const b = fake(() => new Response('boom', { status: 500 }));
+  const r2 = await mk(b.fetchImpl).postDps('GZ');
+  assert(!r2.ok);
+  if (!r2.ok) { assertEquals(r2.kind, 'uncertain'); assertEquals(r2.codes, [{ code: 'HTTP_500', message: '' }]); }
+});
+
+Deno.test('falha ao criar cliente mTLS -> network CLIENT_CONFIG sem vazar erro', async () => {
+  const c = createNfseClient({
+    env: 'test', certPem: 'CERT', keyPem: 'KEY',
+    createHttpClientImpl: () => { throw new Error('PEM-SECRET-CONTEXT'); },
+  });
+  const r = await c.postDps('GZ');
   assert(!r.ok);
   if (!r.ok) {
-    assertEquals(r.kind, 'rejected');
-    assertEquals(r.codes[0].code, 'HTTP_500');
+    assertEquals(r.kind, 'network');
+    assertEquals(r.status, 0);
+    assertEquals(r.codes, [{ code: 'CLIENT_CONFIG', message: '' }]);
   }
+  assert(!JSON.stringify(r).includes('PEM-SECRET'));
 });
 
 Deno.test('AbortError / TimeoutError -> timeout', async () => {
