@@ -94,6 +94,9 @@ CREATE TABLE IF NOT EXISTS public.nfse_issuers (
   ),
   CONSTRAINT nfse_issuers_pf_regime_check CHECK (person_kind <> 'pf' OR tax_regime = 'pf_nao_contribuinte'),
   CONSTRAINT nfse_issuers_pfae_regime_check CHECK (person_kind <> 'pfae' OR tax_regime = 'pf_contribuinte'),
+  CONSTRAINT nfse_issuers_pj_regime_check CHECK (
+    person_kind <> 'pj' OR tax_regime IN ('simples', 'mei', 'presumido', 'real')
+  ),
   CONSTRAINT nfse_issuers_simples_fields_check CHECK (
     tax_regime = 'simples' OR (simples_anexo IS NULL AND simples_apuracao IS NULL)
   ),
@@ -170,13 +173,23 @@ GRANT ALL ON public.nfse_cert_attempts TO service_role;
 
 -- ------------------------------------------------------------
 -- 4) nfse_dps_sequences (§4.3) — teste e produção separados
+--    Numeração do EMITENTE (tipo + documento), não da linha do emissor:
+--    o Id da DPS não tem o emissor, só IBGE + documento + série + número.
+--    Dois emissores com o mesmo CNPJ/CPF (clínicas diferentes, ou emissor
+--    apagado e recriado) compartilham a sequência e nunca repetem número.
+--    Sem FK para nfse_issuers: a sequência sobrevive ao emissor.
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.nfse_dps_sequences (
-  issuer_id uuid NOT NULL REFERENCES public.nfse_issuers(id) ON DELETE CASCADE,
+  document_type text NOT NULL,
+  document text NOT NULL,
   environment text NOT NULL,
   series text NOT NULL,
   last_number bigint NOT NULL DEFAULT 0,
-  PRIMARY KEY (issuer_id, environment, series),
+  PRIMARY KEY (document_type, document, environment, series),
+  CONSTRAINT nfse_dps_sequences_document_check CHECK (
+    (document_type = 'cnpj' AND document ~ '^[0-9]{14}$')
+    OR (document_type = 'cpf' AND document ~ '^[0-9]{11}$')
+  ),
   CONSTRAINT nfse_dps_sequences_environment_check CHECK (environment IN ('test', 'production')),
   CONSTRAINT nfse_dps_sequences_series_check CHECK (series ~ '^[0-9]{5}$'),  -- canônica: 5 dígitos
   CONSTRAINT nfse_dps_sequences_last_number_check CHECK (last_number >= 0 AND last_number <= 999999999999999)
@@ -188,8 +201,11 @@ GRANT ALL ON public.nfse_dps_sequences TO service_role;
 
 -- ------------------------------------------------------------
 -- 5) RLS e privilégios de nfse_issuers
---    Membros leem; só owner/admin escrevem. Status e metadados do
+--    Membros leem; só owner/admin inserem/alteram. Status e metadados do
 --    certificado ficam fora dos privilégios de coluna do authenticated.
+--    Sem DELETE para o app: o emissor é o histórico das notas emitidas
+--    (nfse_documents.issuer_id) e não há fluxo de exclusão; desativar é
+--    status 'inactive'. A numeração da DPS não depende da linha (seção 4).
 -- ------------------------------------------------------------
 ALTER TABLE public.nfse_issuers ENABLE ROW LEVEL SECURITY;
 
@@ -212,14 +228,11 @@ CREATE POLICY nfse_issuers_update_admin
   USING (public.user_is_clinic_owner_or_admin(clinic_id))
   WITH CHECK (public.user_is_clinic_owner_or_admin(clinic_id));
 
+-- sem policy/privilégio de DELETE (ver acima)
 DROP POLICY IF EXISTS nfse_issuers_delete_admin ON public.nfse_issuers;
-CREATE POLICY nfse_issuers_delete_admin
-  ON public.nfse_issuers FOR DELETE
-  TO authenticated
-  USING (public.user_is_clinic_owner_or_admin(clinic_id));
 
 REVOKE ALL ON public.nfse_issuers FROM PUBLIC, anon, authenticated;
-GRANT SELECT, DELETE ON public.nfse_issuers TO authenticated;
+GRANT SELECT ON public.nfse_issuers TO authenticated;
 -- INSERT: status cai no default 'draft'; cert_*, production_approved_*,
 -- dentist_id e created_by não podem ser informados pelo cliente.
 GRANT INSERT (
@@ -358,6 +371,11 @@ COMMENT ON COLUMN public.nfse_documents.environment IS
 -- setadas (o script de verificação faz isso) e ainda assim são servidor.
 -- Fluxos manuais atuais (upload, marcar emitida externamente, cancelar,
 -- substituir, ajustar tooth_index) não tocam nesses campos.
+--
+-- Nota emitida pelo servidor (issuer_id NOT NULL): o app não altera NENHUMA
+-- coluna nem apaga a linha — é o registro do que foi enviado ao governo
+-- (cancelamento só pela edge function, com o evento). Notas manuais
+-- (issuer_id NULL) seguem como antes.
 CREATE OR REPLACE FUNCTION public.nfse_documents_server_fields_guard()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -365,7 +383,21 @@ SET search_path = public
 AS $$
 BEGIN
   IF current_user NOT IN ('authenticated', 'anon') THEN
+    IF TG_OP = 'DELETE' THEN
+      RETURN OLD;
+    END IF;
     RETURN NEW;
+  END IF;
+
+  IF TG_OP IN ('UPDATE', 'DELETE') THEN
+    IF OLD.issuer_id IS NOT NULL THEN
+      RAISE EXCEPTION 'nfse_documents: nota emitida pelo sistema só pode ser alterada ou excluída pelo servidor'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
   END IF;
 
   IF TG_OP = 'INSERT' THEN
@@ -398,7 +430,7 @@ $$;
 
 DROP TRIGGER IF EXISTS trg_nfse_documents_server_fields_guard ON public.nfse_documents;
 CREATE TRIGGER trg_nfse_documents_server_fields_guard
-  BEFORE INSERT OR UPDATE ON public.nfse_documents
+  BEFORE INSERT OR UPDATE OR DELETE ON public.nfse_documents
   FOR EACH ROW EXECUTE FUNCTION public.nfse_documents_server_fields_guard();
 
 -- ------------------------------------------------------------
@@ -470,14 +502,18 @@ BEGIN
   -- então precisam compartilhar a mesma sequência
   v_series := lpad(p_series, 5, '0');
 
-  -- trava a linha da sequência (cria se faltar) e incrementa
-  INSERT INTO public.nfse_dps_sequences AS s (issuer_id, environment, series, last_number)
-  VALUES (p_issuer_id, p_environment, v_series, 0)
-  ON CONFLICT (issuer_id, environment, series) DO NOTHING;
+  -- trava a linha da sequência do EMITENTE (cria se faltar) e incrementa.
+  -- Chave = tipo + documento + ambiente + série (o que forma o Id da DPS),
+  -- não a linha do emissor: outro emissor com o mesmo documento continua a
+  -- mesma numeração em vez de recomeçar em 1 (Id duplicado).
+  INSERT INTO public.nfse_dps_sequences AS s (document_type, document, environment, series, last_number)
+  VALUES (v_issuer.document_type, v_issuer.document, p_environment, v_series, 0)
+  ON CONFLICT (document_type, document, environment, series) DO NOTHING;
 
   UPDATE public.nfse_dps_sequences AS s
      SET last_number = s.last_number + 1
-   WHERE s.issuer_id = p_issuer_id
+   WHERE s.document_type = v_issuer.document_type
+     AND s.document = v_issuer.document
      AND s.environment = p_environment
      AND s.series = v_series
   RETURNING s.last_number INTO v_number;
@@ -865,23 +901,7 @@ GRANT ALL ON public.clinic_features TO service_role;
 
 COMMENT ON TABLE public.clinic_features IS
   'Recursos liberados por clínica (ex.: nfse). Escrita só via SQL Editor/service role.';
-
--- Consulta da flag sem depender de RLS (edge functions/SQL). Só diz se a
--- clínica tem o recurso; não expõe mais nada.
-CREATE OR REPLACE FUNCTION public.clinic_has_feature(p_clinic_id uuid, p_feature text)
-RETURNS boolean
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path = public
-AS $$
-  SELECT EXISTS (
-    SELECT 1 FROM public.clinic_features
-    WHERE clinic_id = p_clinic_id AND feature = p_feature
-  );
-$$;
-
-REVOKE ALL ON FUNCTION public.clinic_has_feature(uuid, text) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.clinic_has_feature(uuid, text) TO authenticated, service_role;
+-- Sem função SECURITY DEFINER de consulta: o app lê a tabela (RLS: só a
+-- própria clínica) e as edge functions leem com service role.
 
 COMMIT;

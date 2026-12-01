@@ -3436,10 +3436,6 @@ export type Database = {
       generate_ai_secretary_prompt:
         | { Args: { p_clinic_id: string }; Returns: string }
         | { Args: { p_instance_name: string }; Returns: string }
-      clinic_has_feature: {
-        Args: { p_clinic_id: string; p_feature: string }
-        Returns: boolean
-      }
       get_ai_secretary_behavior: {
         Args: { p_clinic_id: string }
         Returns: Json

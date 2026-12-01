@@ -38,6 +38,10 @@ DECLARE
   v_note uuid;
   v_rows int;
   v_flag_existed boolean;
+  v_clinic2 uuid;
+  v_issuer2 uuid;
+  v_res3 record;
+  v_srv_note uuid;
 BEGIN
   -- ----------------------------------------------------------
   -- 1) Objetos existem
@@ -102,8 +106,35 @@ BEGIN
   END IF;
   SELECT count(*) INTO v_cnt FROM pg_policies
   WHERE schemaname = 'public' AND tablename = 'nfse_issuers';
-  IF v_cnt <> 4 THEN
-    RAISE EXCEPTION 'FALHA: nfse_issuers tem % policies (esperado 4)', v_cnt;
+  IF v_cnt <> 3 THEN
+    RAISE EXCEPTION 'FALHA: nfse_issuers tem % policies (esperado 3: select/insert/update)', v_cnt;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'nfse_issuers'
+             AND cmd IN ('DELETE', 'ALL')) THEN
+    RAISE EXCEPTION 'FALHA: nfse_issuers tem policy de DELETE';
+  END IF;
+  IF has_table_privilege('authenticated', 'public.nfse_issuers', 'DELETE')
+     OR has_table_privilege('anon', 'public.nfse_issuers', 'DELETE') THEN
+    RAISE EXCEPTION 'FALHA: authenticated/anon têm DELETE em nfse_issuers (emissor não se apaga pelo app)';
+  END IF;
+
+  -- numeração por emitente (tipo + documento + ambiente + série), sem FK para o emissor
+  SELECT count(*) INTO v_cnt FROM information_schema.columns
+  WHERE table_schema = 'public' AND table_name = 'nfse_dps_sequences'
+    AND column_name IN ('document_type', 'document', 'environment', 'series', 'last_number');
+  IF v_cnt <> 5 OR EXISTS (SELECT 1 FROM information_schema.columns
+                           WHERE table_schema = 'public' AND table_name = 'nfse_dps_sequences'
+                             AND column_name = 'issuer_id') THEN
+    RAISE EXCEPTION 'FALHA: nfse_dps_sequences não está chaveada por (document_type, document, environment, series)';
+  END IF;
+  IF (SELECT array_agg(a.attname::text ORDER BY array_position(i.indkey::int2[], a.attnum))
+        FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+       WHERE i.indrelid = 'public.nfse_dps_sequences'::regclass AND i.indisprimary)
+     IS DISTINCT FROM ARRAY['document_type', 'document', 'environment', 'series'] THEN
+    RAISE EXCEPTION 'FALHA: PK de nfse_dps_sequences diferente de (document_type, document, environment, series)';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.nfse_dps_sequences'::regclass AND contype = 'f') THEN
+    RAISE EXCEPTION 'FALHA: nfse_dps_sequences tem FK (a sequência não pode depender da linha do emissor)';
   END IF;
 
   IF has_table_privilege('authenticated', 'public.nfse_issuer_credentials', 'SELECT')
@@ -180,24 +211,9 @@ BEGIN
                AND column_name = 'clinic_id' AND column_default IS NOT NULL) THEN
     RAISE EXCEPTION 'FALHA: clinic_features.clinic_id tem DEFAULT';
   END IF;
-  IF to_regprocedure('public.clinic_has_feature(uuid,text)') IS NULL THEN
-    RAISE EXCEPTION 'FALHA: função clinic_has_feature(uuid, text) não existe';
-  END IF;
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_proc
-    WHERE oid = 'public.clinic_has_feature(uuid,text)'::regprocedure
-      AND prosecdef AND provolatile = 's'
-      AND prorettype = 'boolean'::regtype
-      AND proconfig @> ARRAY['search_path=public']
-  ) THEN
-    RAISE EXCEPTION 'FALHA: clinic_has_feature deve ser boolean STABLE SECURITY DEFINER com search_path=public';
-  END IF;
-  IF NOT has_function_privilege('authenticated', 'public.clinic_has_feature(uuid,text)', 'execute')
-     OR NOT has_function_privilege('service_role', 'public.clinic_has_feature(uuid,text)', 'execute') THEN
-    RAISE EXCEPTION 'FALHA: authenticated/service_role não podem executar clinic_has_feature';
-  END IF;
-  IF has_function_privilege('anon', 'public.clinic_has_feature(uuid,text)', 'execute') THEN
-    RAISE EXCEPTION 'FALHA: anon pode executar clinic_has_feature';
+  -- sem função SECURITY DEFINER que revele a flag de qualquer clínica
+  IF to_regprocedure('public.clinic_has_feature(uuid,text)') IS NOT NULL THEN
+    RAISE EXCEPTION 'FALHA: função clinic_has_feature ainda existe (ignora a RLS de clinic_features)';
   END IF;
 
   -- ----------------------------------------------------------
@@ -244,16 +260,7 @@ BEGIN
   v_flag_existed := EXISTS (SELECT 1 FROM public.clinic_features
                             WHERE clinic_id = v_clinic AND feature = 'nfse');
   DELETE FROM public.clinic_features WHERE clinic_id = v_clinic AND feature = 'nfse';
-  IF public.clinic_has_feature(v_clinic, 'nfse') THEN
-    RAISE EXCEPTION 'FALHA: clinic_has_feature true sem a flag';
-  END IF;
   INSERT INTO public.clinic_features (clinic_id, feature) VALUES (v_clinic, 'nfse');
-  IF NOT public.clinic_has_feature(v_clinic, 'nfse') THEN
-    RAISE EXCEPTION 'FALHA: clinic_has_feature false com a flag';
-  END IF;
-  IF public.clinic_has_feature(v_clinic, 'outra') THEN
-    RAISE EXCEPTION 'FALHA: clinic_has_feature true para recurso não liberado';
-  END IF;
   v_failed := false;
   BEGIN
     INSERT INTO public.clinic_features (clinic_id, feature) VALUES (v_clinic, 'outra');
@@ -267,9 +274,10 @@ BEGIN
   EXECUTE 'SET LOCAL ROLE authenticated';
   SELECT count(*) INTO v_cnt FROM public.clinic_features WHERE clinic_id = v_clinic AND feature = 'nfse';
   IF v_cnt <> 1 THEN RAISE EXCEPTION 'FALHA: membro não enxerga a flag da própria clínica'; END IF;
-  IF NOT public.clinic_has_feature(v_clinic, 'nfse') THEN
-    RAISE EXCEPTION 'FALHA: clinic_has_feature como authenticated deu false';
-  END IF;
+  -- e não enxerga a de outra clínica da qual não é membro
+  SELECT count(*) INTO v_cnt FROM public.clinic_features f
+  WHERE NOT EXISTS (SELECT 1 FROM public.clinic_users cu WHERE cu.clinic_id = f.clinic_id AND cu.user_id = v_user);
+  IF v_cnt <> 0 THEN RAISE EXCEPTION 'FALHA: membro enxerga flag de clínica alheia'; END IF;
   v_failed := false;
   BEGIN
     INSERT INTO public.clinic_features (clinic_id, feature) VALUES (v_clinic, 'nfse')
@@ -323,7 +331,6 @@ BEGIN
   -- clínica), o emissor é apagado temporariamente dentro de um sub-bloco que
   -- sempre termina em exceção — e por isso é desfeito.
   BEGIN
-    DELETE FROM public.nfse_dps_sequences WHERE issuer_id = v_issuer;
     UPDATE public.nfse_documents SET issuer_id = NULL WHERE issuer_id = v_issuer;
     DELETE FROM public.nfse_issuers WHERE id = v_issuer;
 
@@ -371,6 +378,22 @@ BEGIN
     EXCEPTION WHEN check_violation THEN v_failed := true;
     END;
     IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: aceitou pf com regime pf_contribuinte'; END IF;
+
+    -- pj com regime de pessoa física
+    v_failed := false;
+    BEGIN
+      INSERT INTO public.nfse_issuers (clinic_id, document_type, document, person_kind, legal_name, tax_regime)
+      VALUES (v_clinic, 'cnpj', '11222333000181', 'pj', 'X', 'pf_contribuinte');
+    EXCEPTION WHEN check_violation THEN v_failed := true;
+    END;
+    IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: aceitou pj com regime pf_contribuinte'; END IF;
+    v_failed := false;
+    BEGIN
+      INSERT INTO public.nfse_issuers (clinic_id, document_type, document, person_kind, legal_name, tax_regime)
+      VALUES (v_clinic, 'cnpj', '11222333000181', 'pj', 'X', 'pf_nao_contribuinte');
+    EXCEPTION WHEN check_violation THEN v_failed := true;
+    END;
+    IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: aceitou pj com regime pf_nao_contribuinte'; END IF;
 
     -- kind = 'dentist' ainda não permitido
     v_failed := false;
@@ -508,6 +531,46 @@ BEGIN
     RAISE EXCEPTION 'FALHA: segunda reserva deu % (esperado %)', v_res2.dps_number, v_res.dps_number + 1;
   END IF;
 
+  -- mesmo CNPJ em OUTRA clínica (outro emissor): continua a numeração do
+  -- emitente — nunca recomeça em 1 nem repete o Id da DPS
+  SELECT c.id INTO v_clinic2 FROM public.clinics c
+  WHERE c.id <> v_clinic
+    AND NOT EXISTS (SELECT 1 FROM public.nfse_issuers i WHERE i.clinic_id = c.id AND i.kind = 'account')
+  ORDER BY c.created_at LIMIT 1;
+  IF v_clinic2 IS NULL THEN
+    RAISE NOTICE 'AVISO: nenhuma segunda clínica sem emissor; teste de numeração entre emissores PULADO';
+  ELSE
+    INSERT INTO public.nfse_issuers (clinic_id, document_type, document, person_kind,
+                                     legal_name, city_ibge_code, municipal_registration, tax_regime)
+    SELECT v_clinic2, document_type, document, 'pj', 'CHECK SCRIPT 2 LTDA', city_ibge_code, '456', 'simples'
+    FROM public.nfse_issuers WHERE id = v_issuer
+    RETURNING id INTO v_issuer2;
+    UPDATE public.nfse_issuers SET status = 'verified' WHERE id = v_issuer2;
+    BEGIN
+      SELECT * INTO v_res3 FROM public.nfse_reserve_dps(
+        v_issuer2, 'test', NULL, '3106200',
+        (SELECT document_type FROM public.nfse_issuers WHERE id = v_issuer2),
+        (SELECT document FROM public.nfse_issuers WHERE id = v_issuer2),
+        '1');
+    EXCEPTION WHEN unique_violation THEN
+      RAISE EXCEPTION 'FALHA: segundo emissor com o mesmo CNPJ gerou Id de DPS duplicado (numeração por emissor)';
+    END;
+    IF v_res3.dps_number <> v_res2.dps_number + 1 OR v_res3.dps_id = v_res2.dps_id THEN
+      RAISE EXCEPTION 'FALHA: segundo emissor com o mesmo CNPJ deu número % (esperado %)',
+        v_res3.dps_number, v_res2.dps_number + 1;
+    END IF;
+    -- e o primeiro continua depois dele
+    SELECT * INTO v_res FROM public.nfse_reserve_dps(
+      v_issuer, 'test', NULL, '3106200',
+      (SELECT document_type FROM public.nfse_issuers WHERE id = v_issuer),
+      (SELECT document FROM public.nfse_issuers WHERE id = v_issuer),
+      '1');
+    IF v_res.dps_number <> v_res3.dps_number + 1 THEN
+      RAISE EXCEPTION 'FALHA: numeração do emitente não é contínua entre emissores (% depois de %)',
+        v_res.dps_number, v_res3.dps_number;
+    END IF;
+  END IF;
+
   -- produção com emissor fora de 'production' é recusada
   v_failed := false;
   BEGIN
@@ -613,6 +676,38 @@ BEGIN
   UPDATE public.nfse_documents SET status = 'canceled', canceled_at = now() WHERE id = v_note;
   GET DIAGNOSTICS v_rows = ROW_COUNT;
   IF v_rows <> 1 THEN RAISE EXCEPTION 'FALHA: membro não conseguiu cancelar a nota manual'; END IF;
+
+  -- nota manual continua apagável pelo membro
+  INSERT INTO public.nfse_documents (clinic_id, invoice_number, issue_date, service_value, created_by)
+  VALUES (v_clinic, 'CHECK-MANUAL-DEL', current_date, 10, v_user)
+  RETURNING id INTO v_srv_note;
+  DELETE FROM public.nfse_documents WHERE id = v_srv_note;
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  IF v_rows <> 1 THEN RAISE EXCEPTION 'FALHA: membro não conseguiu apagar a nota manual'; END IF;
+
+  -- nota emitida pelo servidor (issuer_id preenchido): o membro ENXERGA a
+  -- linha (probe válido), mas não altera nenhuma coluna nem apaga
+  v_srv_note := v_res.document_id;
+  SELECT count(*) INTO v_cnt FROM public.nfse_documents WHERE id = v_srv_note;
+  IF v_cnt <> 1 THEN RAISE EXCEPTION 'FALHA interna do script: membro não enxerga a nota reservada'; END IF;
+  v_failed := false;
+  BEGIN
+    UPDATE public.nfse_documents SET notes = 'check' WHERE id = v_srv_note;
+  EXCEPTION WHEN insufficient_privilege THEN v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: authenticated alterou coluna livre (notes) de nota emitida pelo servidor'; END IF;
+  v_failed := false;
+  BEGIN
+    UPDATE public.nfse_documents SET status = 'canceled', canceled_at = now() WHERE id = v_srv_note;
+  EXCEPTION WHEN insufficient_privilege THEN v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: authenticated cancelou nota emitida pelo servidor'; END IF;
+  v_failed := false;
+  BEGIN
+    DELETE FROM public.nfse_documents WHERE id = v_srv_note;
+  EXCEPTION WHEN insufficient_privilege THEN v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: authenticated apagou nota emitida pelo servidor'; END IF;
 
   -- servidor (service_role, sem JWT de usuário) pode
   EXECUTE 'RESET ROLE';

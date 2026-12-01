@@ -46,8 +46,7 @@ BEGIN
 END $$;
 
 -- Passo 3 — confirmação
-SELECT f.clinic_id, c.name, f.feature, f.enabled_at, f.enabled_by,
-       public.clinic_has_feature(f.clinic_id, 'nfse') AS clinic_has_feature
+SELECT f.clinic_id, c.name, f.feature, f.enabled_at, f.enabled_by
 FROM public.clinic_features f
 JOIN public.clinics c ON c.id = f.clinic_id
 WHERE f.feature = 'nfse'

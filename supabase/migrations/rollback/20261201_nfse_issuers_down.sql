@@ -34,9 +34,11 @@ BEGIN
   END IF;
 END $$;
 
--- 0) clinic_features e clinic_has_feature (flags por clínica — some a liberação do recurso)
-DROP FUNCTION IF EXISTS public.clinic_has_feature(uuid, text);
+-- 0) clinic_features (flags por clínica — some a liberação do recurso)
 DROP TABLE IF EXISTS public.clinic_features;  -- leva policy e privilégios
+-- clinic_has_feature existiu só num rascunho desta migration (nunca em prod);
+-- o DROP defensivo cobre bancos locais onde o rascunho foi aplicado.
+DROP FUNCTION IF EXISTS public.clinic_has_feature(uuid, text);
 
 -- 1) Funções consumidoras: texto anterior
 -- 1.1) get_payments_without_nfse — de 20260709_exclude_patient_credit_from_nfse_pending.sql
@@ -362,6 +364,7 @@ BEGIN
   END IF;
 END $$;
 
+-- trigger BEFORE INSERT/UPDATE/DELETE (trava notas emitidas pelo servidor)
 DROP TRIGGER IF EXISTS trg_nfse_documents_server_fields_guard ON public.nfse_documents;
 DROP FUNCTION IF EXISTS public.nfse_documents_server_fields_guard();
 
@@ -391,7 +394,8 @@ ALTER TABLE public.nfse_documents
   DROP COLUMN IF EXISTS rejection_message,
   DROP COLUMN IF EXISTS last_attempt_at;
 
--- 4) Tabelas novas (credenciais/tentativas/sequências caem antes do emissor)
+-- 4) Tabelas novas (credenciais/tentativas caem antes do emissor; a
+--    sequência é por documento, sem FK, e cai junto)
 DROP TABLE IF EXISTS public.nfse_dps_sequences;
 DROP TABLE IF EXISTS public.nfse_cert_attempts;
 DROP TABLE IF EXISTS public.nfse_issuer_credentials;
