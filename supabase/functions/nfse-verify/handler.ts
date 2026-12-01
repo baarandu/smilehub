@@ -5,6 +5,7 @@ import { createLogger } from "../_shared/logger.ts";
 import { friendlyMessage } from "../_shared/nfse/errors.ts";
 import type { NfseClient } from "../_shared/nfse/client.ts";
 import { auditMeta, certExpired } from "../_shared/nfse/guards.ts";
+import { dpsId } from "../_shared/nfse/dps.ts";
 import { IssuerAccessError, loadIssuerContext, NoCertificateError } from "../_shared/nfse/issuerContext.ts";
 
 export type Deps = {
@@ -21,19 +22,6 @@ function json(status: number, body: Record<string, unknown>): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 const internal = () => json(500, { code: "internal_error" });
-
-const NOT_CONVENIADA_MSG = "O município do emissor não está conveniado ao padrão nacional da NFS-e.";
-
-// Schema da resposta ainda não confirmado: só um campo booleano claramente falso indica "não conveniada".
-function bodyIndicatesNotConveniada(data: unknown): boolean {
-  if (!data || typeof data !== "object") return false;
-  const d = data as Record<string, unknown>;
-  for (const k of ["convenio", "conveniado", "aderido", "ativo"]) {
-    const v = d[k];
-    if (v === false || (typeof v === "string" && /^(false|n(ao|ão)?|0)$/i.test(v.trim()))) return true;
-  }
-  return false;
-}
 
 export async function handler(req: Request, deps: Deps): Promise<Response> {
   const log = createLogger(FN, req);
@@ -76,8 +64,18 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
     // Certificado vencido: nem tenta o governo.
     if (certExpired(issuer, deps.now?.() ?? new Date())) return json(400, { code: "expired" });
 
+    // Sonda a Sefin (onde as notas são emitidas) com o certificado: HEAD /dps/{id} de uma DPS que não
+    // existe (número máximo). Qualquer resposta HTTP que não seja recusa de certificado prova que o
+    // servidor alcança a Sefin via mTLS. A consulta de convênio do município não é usada: o endereço
+    // documentado responde 404 para todos os municípios (01/12/2026).
+    const probeId = dpsId({
+      cityIbge: issuer.city_ibge_code,
+      issuer: { docType: issuer.document_type === "cpf" ? "cpf" : "cnpj", doc: issuer.document } as never,
+      series: "1",
+      number: 999999999999999,
+    });
     const client = deps.makeClient({ env: "test", certPem: chainPem, keyPem });
-    const r = await client.getConvenio(issuer.city_ibge_code);
+    const r = await client.headDps(probeId);
 
     const audit = (outcome: string) =>
       log.audit(supabase, {
@@ -96,11 +94,8 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       return json(500, { code: "client_config" });
     }
 
-    if (r.ok) {
-      if (bodyIndicatesNotConveniada(r.data)) {
-        audit("not_conveniada");
-        return json(200, { convenio: false, message: NOT_CONVENIADA_MSG });
-      }
+    const reachable = r.ok || (r.kind === "rejected" && r.status >= 400 && r.status < 500);
+    if (reachable) {
       if (issuer.status === "draft") {
         const { error } = await supabase.from("nfse_issuers").update({ status: "verified" }).eq("id", issuer.id);
         if (error) throw new Error("issuer_update_failed");
@@ -109,10 +104,6 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       return json(200, { convenio: true });
     }
 
-    if (r.kind === "rejected" && r.status === 404) {
-      audit("not_conveniada");
-      return json(200, { convenio: false, message: NOT_CONVENIADA_MSG });
-    }
     if (r.kind === "auth") {
       audit("certificate_rejected");
       return json(400, { code: "certificate_rejected", message: friendlyMessage("E1200") });

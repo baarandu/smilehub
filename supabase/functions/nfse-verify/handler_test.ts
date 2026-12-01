@@ -171,7 +171,7 @@ async function capture<T>(fn: () => Promise<T>): Promise<{ result: T; out: strin
   }
 }
 
-type Seen = { env?: string; certPem?: string; keyPem?: string; ibge?: string; calls: number };
+type Seen = { env?: string; certPem?: string; keyPem?: string; ibge?: string; probeId?: string; calls: number };
 function fakeClient(result: ApiResult<unknown>, seen: Seen = { calls: 0 }) {
   return {
     seen,
@@ -180,9 +180,10 @@ function fakeClient(result: ApiResult<unknown>, seen: Seen = { calls: 0 }) {
       seen.certPem = o.certPem;
       seen.keyPem = o.keyPem;
       return {
-        getConvenio: (ibge: string) => {
+        headDps: (id: string) => {
           seen.calls++;
-          seen.ibge = ibge;
+          seen.ibge = id.slice(3, 10);
+          seen.probeId = id;
           return Promise.resolve(result);
         },
       } as unknown as NfseClient;
@@ -227,20 +228,21 @@ Deno.test("convênio ok não altera status diferente de draft", async () => {
   assertEquals(issuerStatus(db), "active");
 });
 
-Deno.test("404 do convênio: 200 convenio false com message, status intacto", async () => {
+Deno.test("sonda na Sefin: id de DPS válido no formato (45 chars) do município e documento do emissor", async () => {
   const db = await seed();
-  const r = await run(db, req({ token: "tok-admin" }), fail("rejected", 404));
-  assertEquals(r.status, 200);
-  assertEquals(r.body.convenio, false);
-  assertEquals(typeof r.body.message, "string");
-  assertEquals(issuerStatus(db), "draft");
+  const r = await run(db, req({ token: "tok-admin" }));
+  assertEquals(r.seen.probeId?.length, 45);
+  assert(r.seen.probeId?.startsWith("DPS5002704"));
 });
 
-Deno.test("200 com campo booleano false: não conveniada", async () => {
-  const db = await seed();
-  const r = await run(db, req({ token: "tok-admin" }), { ok: true, status: 200, data: { convenio: false } });
-  assertEquals(r.body.convenio, false);
-  assertEquals(issuerStatus(db), "draft");
+Deno.test("Sefin responde 4xx (ex.: DPS inexistente 400/404): alcançável com certificado → verified", async () => {
+  for (const st of [400, 404]) {
+    const db = await seed();
+    const r = await run(db, req({ token: "tok-admin" }), fail("rejected", st));
+    assertEquals(r.status, 200);
+    assertEquals(r.body.convenio, true);
+    assertEquals(issuerStatus(db), "verified");
+  }
 });
 
 Deno.test("kind auth: 400 certificate_rejected com mensagem amigável", async () => {
@@ -252,9 +254,9 @@ Deno.test("kind auth: 400 certificate_rejected com mensagem amigável", async ()
   assertEquals(issuerStatus(db), "draft");
 });
 
-Deno.test("rejected: 400 verify_rejected com codes traduzidos", async () => {
+Deno.test("rejected 5xx com códigos: 400 verify_rejected com codes traduzidos", async () => {
   const db = await seed();
-  const r = await run(db, req({ token: "tok-admin" }), fail("rejected", 400, { codes: [{ code: "E1282", message: "x" }] }));
+  const r = await run(db, req({ token: "tok-admin" }), fail("rejected", 500, { codes: [{ code: "E1282", message: "x" }] }));
   assertEquals(r.status, 400);
   assertEquals(r.body.code, "verify_rejected");
   assertEquals((r.body.codes as { code: string }[])[0].code, "E1282");
