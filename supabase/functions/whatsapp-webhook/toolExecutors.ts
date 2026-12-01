@@ -256,12 +256,27 @@ async function executeEnviarArquivo(
   const fileName = args.file_name || "arquivo";
   const caption = args.caption || "";
 
-  // Get public URL from Supabase Storage
-  const { data: urlData } = supabase.storage
-    .from("clinic-files")
-    .getPublicUrl(filePath);
+  // Segurança: o caminho vem dos argumentos da IA. Só arquivos da pasta da
+  // própria clínica podem ser enviados (a função usa service_role e enxergaria
+  // qualquer clínica). O bucket clinic-files é privado: nunca usar URL pública —
+  // o link fica no WhatsApp do paciente, pode ser encaminhado e não expira.
+  if (
+    typeof filePath !== "string" ||
+    !filePath.startsWith(`${context.clinicId}/`) ||
+    filePath.includes("..")
+  ) {
+    return {
+      success: false,
+      message: "Arquivo não encontrado no sistema.",
+    };
+  }
 
-  if (!urlData?.publicUrl) {
+  // URL assinada com validade (7 dias: tempo para o paciente abrir)
+  const { data: urlData } = await supabase.storage
+    .from("clinic-files")
+    .createSignedUrl(filePath, 7 * 24 * 60 * 60);
+
+  if (!urlData?.signedUrl) {
     return {
       success: false,
       message: "Arquivo não encontrado no sistema.",
@@ -288,9 +303,9 @@ async function executeEnviarArquivo(
 
   try {
     if (isDocument) {
-      await evolution.sendDocument(instance, context.phone, urlData.publicUrl, fileName, caption);
+      await evolution.sendDocument(instance, context.phone, urlData.signedUrl, fileName, caption);
     } else {
-      await evolution.sendMedia(instance, context.phone, urlData.publicUrl, caption);
+      await evolution.sendMedia(instance, context.phone, urlData.signedUrl, caption);
     }
 
     return {
