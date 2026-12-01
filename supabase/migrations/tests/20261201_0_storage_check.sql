@@ -118,6 +118,8 @@ BEGIN
   END LOOP;
 END $$;
 
-SELECT 'storage check OK' AS resultado;
-
+-- ROLLBACK antes do SELECT: o SQL Editor mostra só o resultado do último comando.
+-- Se o DO acima falhar, nada depois dele roda e o erro aparece na tela.
 ROLLBACK;
+
+SELECT 'storage check OK' AS resultado;
