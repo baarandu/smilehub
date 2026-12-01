@@ -1,11 +1,18 @@
 -- =====================================================================
--- Correção de segurança (pré-existente desde 17/05/2026): as políticas
--- de três buckets só testavam bucket_id, então qualquer usuário
--- autenticado de QUALQUER clínica podia ler, enviar e apagar arquivos de
--- outras clínicas:
---   nfse-documents          XML/PDF de notas (nome e CPF de pacientes)
---   accountant-submissions  arquivos enviados ao contador
---   expense-receipts        comprovantes de despesa
+-- CORREÇÃO 1 (urgente): fecha acesso ENTRE clínicas no storage.
+-- Pré-existente: políticas que só testavam bucket_id deixavam qualquer
+-- usuário autenticado de QUALQUER clínica mexer em arquivos de outras:
+--   nfse-documents          ler/gravar/alterar/apagar (XML/PDF de notas,
+--                           com nome e CPF de pacientes)
+--   accountant-submissions  ler/gravar/apagar (envios ao contador)
+--   expense-receipts        ler/gravar/apagar (comprovantes de despesa)
+--   clinic-logos            gravar/alterar/apagar (regras antigas
+--                           "Users can ... clinic logos" anulavam as
+--                           regras por clínica, que permanecem)
+--   clinic-assets           gravar/alterar/apagar (leitura pública mantida)
+-- Esta correção só RETIRA acesso indevido entre clínicas. Arrumar o acesso
+-- dentro da própria clínica (regras "mun0q1" sem bucket, patient-documents,
+-- duplicatas de exams, signatures só inserir/ler) é a CORREÇÃO 2.
 --
 -- Agora cada operação exige que a 1ª pasta do caminho seja o id de uma
 -- clínica da qual o usuário é membro. O app já grava nos três buckets em
@@ -81,5 +88,26 @@ CREATE POLICY "expense_receipts_insert" ON storage.objects FOR INSERT TO authent
   WITH CHECK (bucket_id = 'expense-receipts' AND public.storage_path_in_user_clinic(name));
 CREATE POLICY "expense_receipts_delete" ON storage.objects FOR DELETE TO authenticated
   USING (bucket_id = 'expense-receipts' AND public.storage_path_in_user_clinic(name));
+
+-- ---------- clinic-logos: remove as regras antigas de escrita amplas ----------
+-- (as regras "Clinic members can ... clinic logos", por clínica, continuam e
+--  cobrem o upload com upsert em <clinic_id>/logo.* e <clinic_id>/letterhead.*)
+DROP POLICY IF EXISTS "Users can upload clinic logos" ON storage.objects;
+DROP POLICY IF EXISTS "Users can update clinic logos" ON storage.objects;
+DROP POLICY IF EXISTS "Users can delete clinic logos" ON storage.objects;
+
+-- ---------- clinic-assets: escrita só na pasta da própria clínica ----------
+-- (nenhum código do app grava aqui; leitura pública clinic_assets_select mantida)
+DROP POLICY IF EXISTS "clinic_assets_insert" ON storage.objects;
+DROP POLICY IF EXISTS "clinic_assets_update" ON storage.objects;
+DROP POLICY IF EXISTS "clinic_assets_delete" ON storage.objects;
+
+CREATE POLICY "clinic_assets_insert" ON storage.objects FOR INSERT TO authenticated
+  WITH CHECK (bucket_id = 'clinic-assets' AND public.storage_path_in_user_clinic(name));
+CREATE POLICY "clinic_assets_update" ON storage.objects FOR UPDATE TO authenticated
+  USING (bucket_id = 'clinic-assets' AND public.storage_path_in_user_clinic(name))
+  WITH CHECK (bucket_id = 'clinic-assets' AND public.storage_path_in_user_clinic(name));
+CREATE POLICY "clinic_assets_delete" ON storage.objects FOR DELETE TO authenticated
+  USING (bucket_id = 'clinic-assets' AND public.storage_path_in_user_clinic(name));
 
 COMMIT;

@@ -100,7 +100,8 @@ ORDER BY b.public DESC, b.id;
 --     "so_bucket" = a regra só confere o nome do bucket (sem clínica/usuário).
 SELECT coalesce(substring(coalesce(qual,'') || coalesce(with_check,'') FROM $$bucket_id\s*=\s*'([^']+)'$$), '(nenhum)') AS bucket,
        policyname, cmd, roles, permissive,
-       ((coalesce(qual,'') || coalesce(with_check,'')) !~* '(clinic|auth\.uid|owner|foldername|split_part|storage_path_in_user_clinic)') AS so_bucket,
+       (regexp_replace(coalesce(qual,'') || coalesce(with_check,''), $$'[^']*'$$, '', 'g')
+          !~* '(clinic_users|auth\.uid|owner|foldername|split_part|storage_path_in_user_clinic)') AS so_bucket,
        qual, with_check
 FROM pg_policies
 WHERE schemaname = 'storage' AND tablename = 'objects'

@@ -34,14 +34,20 @@ BEGIN
     RAISE EXCEPTION 'esperava 10 políticas com checagem de clínica, achei %', v_n;
   END IF;
 
-  -- nenhuma política ampla (sem filtro de bucket) em storage.objects
-  SELECT count(*) INTO v_n
-  FROM pg_policies
-  WHERE schemaname = 'storage' AND tablename = 'objects'
-    AND (coalesce(qual,'') || coalesce(with_check,'')) NOT ILIKE '%bucket_id%';
-  IF v_n <> 0 THEN
-    RAISE EXCEPTION 'existem % políticas em storage.objects sem filtro de bucket (mantêm acesso amplo)', v_n;
+  -- (A exigência "nenhuma política sem filtro de bucket" é da CORREÇÃO 2:
+  --  hoje existem as regras "Clinic members full access mun0q1_*", que são
+  --  por clínica — não abrem acesso entre clínicas — e saem na correção 2.)
+
+  -- clinic-logos: regras amplas antigas removidas; clinic-assets: escrita por clínica
+  IF EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='storage' AND tablename='objects'
+             AND policyname IN ('Users can upload clinic logos','Users can update clinic logos','Users can delete clinic logos')) THEN
+    RAISE EXCEPTION 'regras amplas antigas de clinic-logos ainda existem';
   END IF;
+  SELECT count(*) INTO v_n FROM pg_policies
+  WHERE schemaname='storage' AND tablename='objects'
+    AND policyname IN ('clinic_assets_insert','clinic_assets_update','clinic_assets_delete')
+    AND (coalesce(qual,'') || coalesce(with_check,'')) ILIKE '%storage_path_in_user_clinic%';
+  IF v_n <> 3 THEN RAISE EXCEPTION 'esperava 3 políticas de escrita por clínica em clinic-assets, achei %', v_n; END IF;
 
   -- 2) um usuário real e uma clínica dele; pasta "outra" fora das clínicas dele
   SELECT cu.user_id, cu.clinic_id INTO v_user, v_clinic FROM public.clinic_users cu LIMIT 1;
@@ -115,6 +121,50 @@ BEGIN
     END;
     RESET ROLE;
     IF v_n <> 0 THEN RAISE EXCEPTION '[%] anon vê % arquivos', v_bucket, v_n; END IF;
+  END LOOP;
+
+  -- Buckets em que só a ESCRITA entre clínicas é fechada (leitura fica como está)
+  FOREACH v_bucket IN ARRAY ARRAY['clinic-logos','clinic-assets'] LOOP
+    INSERT INTO storage.objects (bucket_id, name)
+    VALUES (v_bucket, v_other::text || '/__check_alheia.png');
+
+    PERFORM set_config('request.jwt.claim.sub', v_user::text, true);
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user, 'role', 'authenticated')::text, true);
+    SET LOCAL ROLE authenticated;
+
+    -- grava na própria pasta (controle positivo)
+    BEGIN
+      INSERT INTO storage.objects (bucket_id, name) VALUES (v_bucket, v_clinic::text || '/__check_ok.png');
+    EXCEPTION WHEN others THEN
+      RESET ROLE; RAISE EXCEPTION '[%] usuário NÃO consegue gravar na própria pasta: %', v_bucket, SQLERRM;
+    END;
+
+    -- não grava em pasta alheia
+    v_blocked := false;
+    BEGIN
+      INSERT INTO storage.objects (bucket_id, name) VALUES (v_bucket, v_other::text || '/__check_invasao.png');
+    EXCEPTION WHEN insufficient_privilege THEN v_blocked := true;
+    END;
+    IF NOT v_blocked THEN RESET ROLE; RAISE EXCEPTION '[%] usuário conseguiu GRAVAR em pasta alheia', v_bucket; END IF;
+
+    -- não altera nem apaga arquivo alheio
+    v_n := 0;
+    BEGIN
+      UPDATE storage.objects SET name = name WHERE bucket_id = v_bucket AND name = v_other::text || '/__check_alheia.png';
+      GET DIAGNOSTICS v_n = ROW_COUNT;
+    EXCEPTION WHEN insufficient_privilege THEN v_n := 0;
+    END;
+    IF v_n <> 0 THEN RESET ROLE; RAISE EXCEPTION '[%] usuário conseguiu ALTERAR arquivo alheio', v_bucket; END IF;
+
+    v_n := 0;
+    BEGIN
+      DELETE FROM storage.objects WHERE bucket_id = v_bucket AND name = v_other::text || '/__check_alheia.png';
+      GET DIAGNOSTICS v_n = ROW_COUNT;
+    EXCEPTION WHEN others THEN v_n := 0;
+    END;
+    IF v_n <> 0 THEN RESET ROLE; RAISE EXCEPTION '[%] usuário conseguiu APAGAR arquivo alheio', v_bucket; END IF;
+
+    RESET ROLE;
   END LOOP;
 END $$;
 
