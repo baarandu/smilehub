@@ -16,6 +16,7 @@ import { useOnboarding } from '@/contexts/OnboardingContext';
 import { useClinic } from '@/contexts/ClinicContext';
 import { useConfirmDialog } from '@/hooks/useConfirmDialog';
 import { CardMachinesSection } from '@/components/financial/CardMachinesSection';
+import { NfseIssuerSettings } from '@/components/nfse/NfseIssuerSettings';
 import { useCardMachines } from '@/hooks/useCardMachines';
 import { ProlaboreManagement } from '@/components/prolabore/ProlaboreManagement';
 import { FatorRCard } from '@/components/prolabore/FatorRCard';
@@ -544,6 +545,7 @@ export default function FinancialSettings() {
 
                 {/* Card Machines Section */}
                 <CardMachinesSection />
+                <NfseIssuerSettings />
 
                 {/* Card Brands Management Section */}
                 <Card className="border-slate-200 shadow-sm">

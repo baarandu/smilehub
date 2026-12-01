@@ -1,0 +1,439 @@
+import { useEffect, useMemo, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Button } from '@/components/ui/button';
+import { Label } from '@/components/ui/label';
+import { Badge } from '@/components/ui/badge';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Loader2, FileCheck2, AlertTriangle } from 'lucide-react';
+import { useToast } from '@/hooks/use-toast';
+import { useClinic } from '@/contexts/ClinicContext';
+import { incomeTaxService } from '@/services/incomeTaxService';
+import { NfseFunctionError } from '@/services/nfseIssuers';
+import {
+  useNfseIssuer, useSaveNfseIssuer, useUploadNfseCertificate, useVerifyNfseIssuer,
+  useEmitNfseTest, useCancelNfseTest,
+} from '@/hooks/useNfseIssuer';
+import type { NfseIssuer, NfseIssuerInput, NfsePersonKind } from '@/types/nfseIssuer';
+import { nextStepFor, statusLabel, certDaysLeft } from './nfseIssuerStatus';
+import { nfseErrorMessage } from './nfseErrorMessages';
+import { NfseCertificateUpload } from './NfseCertificateUpload';
+
+const UFS = ['AC','AL','AP','AM','BA','CE','DF','ES','GO','MA','MT','MS','MG','PA','PB','PR','PE','PI','RJ','RN','RS','RO','RR','SC','SP','SE','TO'];
+const digits = (s: string) => s.replace(/\D/g, '');
+
+interface FormState {
+  person_kind: NfsePersonKind;
+  document: string;
+  holder_cpf: string;
+  legal_name: string;
+  municipal_registration: string;
+  city_ibge_code: string;
+  address_uf: string;
+  tax_regime: string;
+  simples_anexo: string;
+  special_regime: string;
+  service_code: string;
+  iss_rate: string;
+  default_description: string;
+}
+
+const EMPTY: FormState = {
+  person_kind: 'pj', document: '', holder_cpf: '', legal_name: '', municipal_registration: '',
+  city_ibge_code: '', address_uf: '', tax_regime: 'simples', simples_anexo: '', special_regime: '0',
+  service_code: '041201', iss_rate: '', default_description: 'Serviços odontológicos',
+};
+
+function fromIssuer(i: NfseIssuer): FormState {
+  return {
+    person_kind: i.person_kind as NfsePersonKind,
+    document: i.document, holder_cpf: i.holder_cpf ?? '', legal_name: i.legal_name,
+    municipal_registration: i.municipal_registration ?? '', city_ibge_code: i.city_ibge_code ?? '',
+    address_uf: i.address_uf ?? '', tax_regime: i.tax_regime, simples_anexo: i.simples_anexo ?? '',
+    special_regime: i.special_regime, service_code: i.service_code,
+    iss_rate: i.iss_rate == null ? '' : String(i.iss_rate), default_description: i.default_description ?? '',
+  };
+}
+
+const REGIME_MAP: Record<string, string> = { simples: 'simples', lucro_presumido: 'presumido', lucro_real: 'real' };
+const ANEXO_MAP: Record<string, string> = { anexo_iii: 'III', anexo_v: 'V' };
+
+function toInput(f: FormState): NfseIssuerInput {
+  const isPf = f.person_kind === 'pf';
+  const regime = f.person_kind === 'pfae' ? 'pf_contribuinte' : isPf ? 'pf_nao_contribuinte' : f.tax_regime;
+  const rate = f.iss_rate.trim().replace(',', '.');
+  return {
+    document_type: isPf ? 'cpf' : 'cnpj',
+    document: digits(f.document),
+    person_kind: f.person_kind,
+    holder_cpf: f.person_kind === 'pfae' ? digits(f.holder_cpf) : null,
+    legal_name: f.legal_name.trim(),
+    municipal_registration: f.municipal_registration.trim() || null,
+    city_ibge_code: f.city_ibge_code.trim() || null,
+    address_uf: f.address_uf || null,
+    tax_regime: regime,
+    simples_anexo: regime === 'simples' && f.simples_anexo ? f.simples_anexo : null,
+    special_regime: f.special_regime,
+    service_code: f.service_code.trim(),
+    iss_rate: rate === '' ? null : Number(rate),
+    default_description: f.default_description.trim() || null,
+  };
+}
+
+const FISCAL_KEYS: (keyof FormState)[] = ['city_ibge_code', 'municipal_registration', 'document', 'person_kind', 'holder_cpf'];
+const NOTE_KEYS: (keyof FormState)[] = ['tax_regime', 'simples_anexo', 'special_regime', 'service_code', 'iss_rate', 'default_description'];
+
+export function fiscalChangeWarning(status: string, saved: FormState, cur: FormState): string | null {
+  const norm = (k: keyof FormState, f: FormState) => (k === 'document' || k === 'holder_cpf' ? digits(f[k]) : f[k].trim());
+  if (status === 'verified' || status === 'test_ok') {
+    if (FISCAL_KEYS.some((k) => norm(k, saved) !== norm(k, cur))) return 'Isso exigirá nova verificação e nova nota de teste.';
+  }
+  if (status === 'test_ok' && NOTE_KEYS.some((k) => norm(k, saved) !== norm(k, cur))) return 'Isso exigirá nova nota de teste.';
+  return null;
+}
+
+function currentMonth(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+export function NfseIssuerSettings() {
+  const { clinicId } = useClinic();
+  const { toast } = useToast();
+  const { data: issuer, isLoading } = useNfseIssuer(clinicId);
+  const { data: profile } = useQuery({
+    queryKey: ['fiscal-profile', clinicId],
+    queryFn: () => incomeTaxService.getFiscalProfile(),
+    enabled: !!clinicId && !issuer && !isLoading,
+  });
+  const save = useSaveNfseIssuer(clinicId, issuer?.id);
+  const upload = useUploadNfseCertificate(clinicId);
+  const verify = useVerifyNfseIssuer(clinicId);
+  const emit = useEmitNfseTest(clinicId);
+  const cancel = useCancelNfseTest(clinicId);
+
+  const [form, setForm] = useState<FormState>(EMPTY);
+  const [loadedId, setLoadedId] = useState<string | null | undefined>(undefined);
+  const [profileApplied, setProfileApplied] = useState(false);
+
+  // sincroniza o formulário com o emissor salvo (uma vez por emissor)
+  useEffect(() => {
+    if (isLoading) return;
+    const id = issuer?.id ?? null;
+    if (loadedId === id) return;
+    setLoadedId(id);
+    if (issuer) setForm(fromIssuer(issuer));
+  }, [issuer, isLoading, loadedId]);
+
+  // pré-preenche do perfil fiscal só quando ainda não há emissor
+  useEffect(() => {
+    if (issuer || profileApplied || !profile) return;
+    setProfileApplied(true);
+    setForm((f) => {
+      const pj = profile.pj_enabled || !!profile.pj_cnpj;
+      return {
+        ...f,
+        person_kind: pj ? 'pj' : 'pfae',
+        document: pj ? (profile.pj_cnpj ?? '') : '',
+        holder_cpf: profile.pf_cpf ?? '',
+        legal_name: profile.pj_razao_social ?? '',
+        tax_regime: REGIME_MAP[profile.pj_regime_tributario ?? ''] ?? f.tax_regime,
+        simples_anexo: ANEXO_MAP[profile.simples_anexo as string] ?? '',
+        address_uf: profile.pf_state ?? '',
+      };
+    });
+  }, [profile, issuer, profileApplied]);
+
+  const set = <K extends keyof FormState>(k: K, v: FormState[K]) => setForm((f) => ({ ...f, [k]: v }));
+
+  const cityInvalid = form.city_ibge_code !== '' && !/^\d{7}$/.test(form.city_ibge_code);
+  const docLen = form.person_kind === 'pf' ? 11 : 14;
+  const docInvalid = digits(form.document).length !== docLen;
+  const holderInvalid = form.person_kind === 'pfae' && digits(form.holder_cpf).length !== 11;
+  const formInvalid = cityInvalid || docInvalid || holderInvalid || !form.legal_name.trim() || !/^\d{6}$/.test(form.service_code);
+
+  const warning = useMemo(
+    () => (issuer ? fiscalChangeWarning(issuer.status, fromIssuer(issuer), form) : null),
+    [issuer, form],
+  );
+
+  const step = nextStepFor(issuer ?? null);
+  const daysLeft = certDaysLeft(issuer?.cert_valid_until ?? null);
+
+  const fail = (e: unknown) => {
+    const payload = e instanceof NfseFunctionError ? e.payload : { code: 'internal_error' };
+    toast({ variant: 'destructive', title: 'Erro', description: nfseErrorMessage(payload) });
+  };
+
+  const handleSave = async () => {
+    try {
+      await save.mutateAsync(toInput(form));
+      toast({ title: 'Salvo', description: 'Emissor de NFS-e salvo.' });
+    } catch (e) {
+      toast({ variant: 'destructive', title: 'Erro', description: e instanceof Error ? e.message : 'Erro ao salvar.' });
+    }
+  };
+
+  const handleUpload = async (file: File, password: string) => {
+    await upload.mutateAsync({ issuerId: issuer!.id, file, password });
+    toast({ title: 'Certificado enviado', description: 'Certificado validado e armazenado com segurança.' });
+  };
+
+  const handleVerify = async () => {
+    try {
+      const r = await verify.mutateAsync(issuer!.id);
+      if (r.convenio) toast({ title: 'Verificado', description: 'Certificado e município verificados.' });
+      else toast({ variant: 'destructive', title: 'Município sem convênio', description: r.message ?? 'Município não conveniado.' });
+    } catch (e) { fail(e); }
+  };
+
+  // nota de teste
+  const [takerCpf, setTakerCpf] = useState('');
+  const [takerName, setTakerName] = useState('');
+  const [amount, setAmount] = useState('1,00');
+  const [competence, setCompetence] = useState(currentMonth());
+  const [description, setDescription] = useState('');
+  const [testDocId, setTestDocId] = useState<string | null>(null);
+  const [testState, setTestState] = useState<string | null>(null);
+  const [justificativa, setJustificativa] = useState('');
+  const [noteMsg, setNoteMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (issuer?.default_description && !description) setDescription(issuer.default_description);
+  }, [issuer?.default_description]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const amountNumber = Number(amount.replace(/\./g, '').replace(',', '.'));
+  const noteInvalid = digits(takerCpf).length !== 11 || !takerName.trim() || !description.trim()
+    || !Number.isFinite(amountNumber) || amountNumber <= 0;
+
+  const handleEmit = async () => {
+    setNoteMsg(null);
+    try {
+      const r = await emit.mutateAsync({
+        issuerId: issuer!.id, takerCpf: digits(takerCpf), takerName: takerName.trim(), description: description.trim(),
+        amount: Math.round(amountNumber * 100) / 100, competence: `${competence}-01`,
+      });
+      setTestDocId(r.document_id);
+      setTestState(r.status);
+      if (r.status === 'pending_check') setNoteMsg(nfseErrorMessage({ code: 'pending_check' }));
+      else if (r.status === 'rejected') setNoteMsg(nfseErrorMessage({ code: 'verify_rejected', codes: r.codes }));
+      else setNoteMsg('Nota de teste emitida (sem validade fiscal).');
+    } catch (e) {
+      if (e instanceof NfseFunctionError && e.payload.code === 'government_unavailable') {
+        const id = (e.payload as { document_id?: string }).document_id;
+        if (id) { setTestDocId(id); setTestState('pending_check'); }
+      }
+      setNoteMsg(e instanceof NfseFunctionError ? nfseErrorMessage(e.payload) : nfseErrorMessage({ code: 'internal_error' }));
+    }
+  };
+
+  const justOk = justificativa.trim().length >= 15 && justificativa.trim().length <= 255;
+  const handleCancel = async () => {
+    if (!testDocId) return;
+    setNoteMsg(null);
+    try {
+      await cancel.mutateAsync({ documentId: testDocId, justificativa: justificativa.trim() });
+      setTestState('canceled');
+      setNoteMsg('Nota de teste cancelada.');
+    } catch (e) {
+      setNoteMsg(e instanceof NfseFunctionError ? nfseErrorMessage(e.payload) : nfseErrorMessage({ code: 'internal_error' }));
+    }
+  };
+
+  if (isLoading) {
+    return <Card><CardContent className="py-8 flex justify-center"><Loader2 className="h-5 w-5 animate-spin" /></CardContent></Card>;
+  }
+
+  const isPfae = form.person_kind === 'pfae';
+  const isPf = form.person_kind === 'pf';
+
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex items-center justify-between gap-2">
+          <CardTitle className="flex items-center gap-2"><FileCheck2 className="h-5 w-5" /> Emissão de NFS-e</CardTitle>
+          {issuer && <Badge variant="secondary">{statusLabel(issuer.status)}</Badge>}
+        </div>
+        <CardDescription>Configure o emissor da conta, envie o certificado A1 e faça uma nota de teste.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-6">
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="space-y-1">
+            <Label>Tipo de emissor</Label>
+            <Select value={form.person_kind} onValueChange={(v) => set('person_kind', v as NfsePersonKind)}>
+              <SelectTrigger aria-label="Tipo de emissor"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="pj">Empresa (CNPJ)</SelectItem>
+                <SelectItem value="pfae">Dentista autônomo (CNPJ PF)</SelectItem>
+                <SelectItem value="pf">CPF dispensado de CNPJ</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="nfse-document">{isPf ? 'CPF' : 'CNPJ'}</Label>
+            <Input id="nfse-document" value={form.document} onChange={(e) => set('document', e.target.value)} />
+          </div>
+          {isPfae && (
+            <div className="space-y-1">
+              <Label htmlFor="nfse-holder">CPF do titular</Label>
+              <Input id="nfse-holder" value={form.holder_cpf} onChange={(e) => set('holder_cpf', e.target.value)} />
+            </div>
+          )}
+          <div className="space-y-1">
+            <Label htmlFor="nfse-name">Razão social / nome</Label>
+            <Input id="nfse-name" value={form.legal_name} onChange={(e) => set('legal_name', e.target.value)} />
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="nfse-im">Inscrição municipal</Label>
+            <Input id="nfse-im" value={form.municipal_registration} onChange={(e) => set('municipal_registration', e.target.value)} />
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="nfse-ibge">Código IBGE do município</Label>
+            <Input id="nfse-ibge" inputMode="numeric" maxLength={7} value={form.city_ibge_code}
+              onChange={(e) => set('city_ibge_code', digits(e.target.value))} />
+            <p className="text-xs text-muted-foreground">Código IBGE do município (7 dígitos) — consulte em ibge.gov.br/cidades</p>
+            {cityInvalid && <p role="alert" className="text-xs text-destructive">O código IBGE deve ter 7 dígitos.</p>}
+          </div>
+          <div className="space-y-1">
+            <Label>UF (apenas exibição)</Label>
+            <Select value={form.address_uf} onValueChange={(v) => set('address_uf', v)}>
+              <SelectTrigger aria-label="UF"><SelectValue placeholder="UF" /></SelectTrigger>
+              <SelectContent>{UFS.map((u) => <SelectItem key={u} value={u}>{u}</SelectItem>)}</SelectContent>
+            </Select>
+          </div>
+          {form.person_kind === 'pj' && (
+            <div className="space-y-1">
+              <Label>Regime tributário</Label>
+              <Select value={form.tax_regime} onValueChange={(v) => set('tax_regime', v)}>
+                <SelectTrigger aria-label="Regime tributário"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="simples">Simples Nacional</SelectItem>
+                  <SelectItem value="mei">MEI</SelectItem>
+                  <SelectItem value="presumido">Lucro presumido</SelectItem>
+                  <SelectItem value="real">Lucro real</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+          {form.person_kind === 'pj' && form.tax_regime === 'simples' && (
+            <div className="space-y-1">
+              <Label>Anexo do Simples</Label>
+              <Select value={form.simples_anexo} onValueChange={(v) => set('simples_anexo', v)}>
+                <SelectTrigger aria-label="Anexo do Simples"><SelectValue placeholder="Anexo" /></SelectTrigger>
+                <SelectContent>{['I','II','III','IV','V'].map((a) => <SelectItem key={a} value={a}>Anexo {a}</SelectItem>)}</SelectContent>
+              </Select>
+            </div>
+          )}
+          <div className="space-y-1">
+            <Label>Regime especial</Label>
+            <Select value={form.special_regime} onValueChange={(v) => set('special_regime', v)}>
+              <SelectTrigger aria-label="Regime especial"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="0">Nenhum</SelectItem>
+                <SelectItem value="5">Profissional autônomo</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="nfse-service">Código do serviço</Label>
+            <Input id="nfse-service" value={form.service_code} onChange={(e) => set('service_code', digits(e.target.value))} maxLength={6} />
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="nfse-rate">Alíquota ISS (%)</Label>
+            <Input id="nfse-rate" inputMode="decimal" value={form.iss_rate} onChange={(e) => set('iss_rate', e.target.value)} />
+          </div>
+          <div className="space-y-1 sm:col-span-2">
+            <Label htmlFor="nfse-desc">Descrição padrão do serviço</Label>
+            <Input id="nfse-desc" value={form.default_description} onChange={(e) => set('default_description', e.target.value)} />
+          </div>
+        </div>
+
+        {warning && (
+          <p className="flex items-center gap-2 text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-md p-3">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{warning}</span>
+          </p>
+        )}
+        <Button type="button" onClick={handleSave} disabled={formInvalid || save.isPending}>
+          {save.isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+          Salvar emissor
+        </Button>
+
+        {issuer && (
+          <div className="border-t pt-4 space-y-4">
+            <h3 className="font-medium">Certificado digital</h3>
+            {issuer.cert_valid_until && (
+              <div className="text-sm space-y-1">
+                <p>Titular: {issuer.cert_subject ?? '—'}</p>
+                <p>Documento: {issuer.cert_document ?? '—'}</p>
+                <p>Validade: {new Date(issuer.cert_valid_until).toLocaleDateString('pt-BR')}</p>
+                {step === 'cert_expired' && <p className="text-destructive">Certificado vencido. Envie um novo.</p>}
+                {daysLeft !== null && daysLeft >= 0 && daysLeft < 30 && (
+                  <p className="text-amber-700">Certificado vence em {daysLeft} dia(s). Envie um novo antes do vencimento.</p>
+                )}
+              </div>
+            )}
+            {(step === 'upload_cert' || step === 'cert_expired' || issuer.cert_valid_until) && (
+              <NfseCertificateUpload
+                label={step === 'upload_cert' ? 'Enviar certificado' : 'Substituir certificado'}
+                onUpload={handleUpload}
+              />
+            )}
+            {step === 'verify' && (
+              <Button type="button" onClick={handleVerify} disabled={verify.isPending}>
+                {verify.isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+                Verificar certificado e município
+              </Button>
+            )}
+
+            {(step === 'test_note' || step === 'done') && (
+              <div className="space-y-3 border rounded-md p-4">
+                <h3 className="font-medium">Nota de teste</h3>
+                <p className="text-xs text-muted-foreground">Emitida em ambiente de produção restrita, sem validade fiscal.</p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <Label htmlFor="nfse-taker-cpf">CPF do tomador</Label>
+                    <Input id="nfse-taker-cpf" inputMode="numeric" value={takerCpf} onChange={(e) => setTakerCpf(e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="nfse-taker-name">Nome do tomador</Label>
+                    <Input id="nfse-taker-name" value={takerName} onChange={(e) => setTakerName(e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="nfse-amount">Valor (R$)</Label>
+                    <Input id="nfse-amount" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="nfse-competence">Competência</Label>
+                    <Input id="nfse-competence" type="month" value={competence} onChange={(e) => setCompetence(e.target.value)} />
+                  </div>
+                  <div className="space-y-1 sm:col-span-2">
+                    <Label htmlFor="nfse-note-desc">Descrição</Label>
+                    <Input id="nfse-note-desc" value={description} onChange={(e) => setDescription(e.target.value)} />
+                  </div>
+                </div>
+                <Button type="button" onClick={handleEmit} disabled={noteInvalid || emit.isPending}>
+                  {emit.isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+                  Emitir nota de teste
+                </Button>
+                {noteMsg && <p role="status" className="text-sm">{noteMsg}</p>}
+                {testDocId && testState !== 'canceled' && testState !== 'rejected' && (
+                  <div className="space-y-2 pt-2 border-t">
+                    <Label htmlFor="nfse-just">Justificativa do cancelamento (15 a 255 caracteres)</Label>
+                    <Input id="nfse-just" value={justificativa} onChange={(e) => setJustificativa(e.target.value)} />
+                    <Button type="button" variant="outline" onClick={handleCancel} disabled={!justOk || cancel.isPending}>
+                      Cancelar nota de teste
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        <p className="text-sm text-muted-foreground">Emissão em produção será liberada na próxima etapa</p>
+      </CardContent>
+    </Card>
+  );
+}
