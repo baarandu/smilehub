@@ -157,3 +157,31 @@ Deno.test('nenhum console.* recebe corpo, PEM ou cabeçalhos', async () => {
   const all = seen.join('\n');
   for (const s of ['dpsXmlGZipB64', 'SECRET', 'SEGREDO_RESP', 'CERT', 'KEY']) assert(!all.includes(s), s);
 });
+
+Deno.test('429/503 -> unavailable com Retry-After', async () => {
+  const run = async (s: number, h?: string) => {
+    const { fetchImpl } = fake(() => new Response('', { status: s, headers: h ? { 'Retry-After': h } : {} }));
+    return await mk(fetchImpl).postDps('GZ');
+  };
+  const a = await run(429);
+  assert(!a.ok);
+  if (!a.ok) { assertEquals(a.kind, 'unavailable'); assertEquals(a.status, 429); assertEquals('retryAfterSeconds' in a, false); }
+  const b = await run(429, '120');
+  assert(!b.ok);
+  if (!b.ok) { assertEquals(b.kind, 'unavailable'); assertEquals(b.retryAfterSeconds, 120); }
+  const c = await run(503, '30');
+  assert(!c.ok);
+  if (!c.ok) { assertEquals(c.kind, 'unavailable'); assertEquals(c.retryAfterSeconds, 30); }
+  const d = await run(429, new Date(Date.now() + 60_000).toUTCString());
+  assert(!d.ok);
+  if (!d.ok) assert((d.retryAfterSeconds ?? -1) >= 55 && d.retryAfterSeconds! <= 60);
+  const e = await run(429, 'lixo');
+  assert(!e.ok);
+  if (!e.ok) assertEquals('retryAfterSeconds' in e, false);
+  const f = await run(401);
+  assert(!f.ok);
+  if (!f.ok) assertEquals(f.kind, 'auth');
+  const g = await run(400);
+  assert(!g.ok);
+  if (!g.ok) assertEquals(g.kind, 'rejected');
+});

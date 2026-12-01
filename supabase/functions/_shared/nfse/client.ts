@@ -24,8 +24,9 @@ export function baseUrl(env: NfseEnv): string {
  * Failure kinds:
  * - timeout, network, uncertain: the request MAY have arrived; reconcile via
  *   HEAD/GET /dps before any retry. status is 0 for timeout/network.
- * - unavailable (HTTP 503): not processed.
- * - rejected / auth: definitive answer from the server.
+ * - unavailable (HTTP 503/429): not processed; retry later honoring retryAfterSeconds.
+ * - auth (401/403): do not retry; certificate rejected.
+ * - rejected: definitive answer from the server.
  */
 export type ApiResult<T> =
   | { ok: true; status: number; data: T }
@@ -34,6 +35,7 @@ export type ApiResult<T> =
     status: number;
     kind: 'rejected' | 'timeout' | 'network' | 'auth' | 'unavailable' | 'uncertain';
     codes: ErrorCode[];
+    retryAfterSeconds?: number;
   };
 
 export type NfseClient = {
@@ -62,6 +64,15 @@ function mtlsFetch(certPem: string, keyPem: string, create: CreateHttpClient): {
   const client = create({ cert: certPem, key: keyPem }) as any;
   // deno-lint-ignore no-explicit-any
   return { fetch: ((i: any, init: any) => fetch(i, { ...init, client })) as typeof fetch, close: () => client.close?.() };
+}
+
+function retryAfter(h: string | null): number | undefined {
+  if (!h) return undefined;
+  const t = h.trim();
+  if (/^\d+$/.test(t)) return parseInt(t, 10);
+  const ms = Date.parse(t);
+  if (Number.isNaN(ms)) return undefined;
+  return Math.max(0, Math.round((ms - Date.now()) / 1000));
 }
 
 export function createNfseClient(opts: NfseClientOpts): NfseClient {
@@ -106,8 +117,11 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
     const s = res.status;
     if (s >= 200 && s < 300) return { ok: true, status: s, data: onOk(s, parsed) };
     if (s === 401 || s === 403) return { ok: false, status: s, kind: 'auth', codes: parseErrorBody(parsed) };
-    if (s === 503) return { ok: false, status: s, kind: 'unavailable', codes: [] };
     const codes = parseErrorBody(parsed);
+    if (s === 503 || s === 429) {
+      const ra = retryAfter(res.headers.get('retry-after'));
+      return { ok: false, status: s, kind: 'unavailable', codes: s === 429 ? codes : [], ...(ra === undefined ? {} : { retryAfterSeconds: ra }) };
+    }
     const http = [{ code: `HTTP_${s}`, message: '' }];
     if (s >= 500 && (s === 502 || s === 504 || !codes.length)) {
       return { ok: false, status: s, kind: 'uncertain', codes: s === 502 || s === 504 ? (codes.length ? codes : http) : http };
