@@ -343,6 +343,63 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_nfse_invoice_number_per_clinic_env
 COMMENT ON COLUMN public.nfse_documents.environment IS
   'test = produção restrita (sem validade fiscal, nunca vai ao contador); production = nota real. Decidido pela URL usada, nunca pela resposta.';
 
+-- Ambiente e campos da emissão só pelo servidor. A policy
+-- nfse_update_own_clinic deixa qualquer membro alterar qualquer coluna; sem
+-- esta trava um cliente forjado transformaria nota de teste em produção.
+--
+-- Quem é "usuário final": a PostgREST faz SET ROLE para o papel do JWT, então
+-- chamadas do app chegam como authenticated/anon. service_role (edge
+-- functions), postgres (SQL Editor) e funções SECURITY DEFINER (ex.:
+-- nfse_reserve_dps) passam. SECURITY INVOKER de propósito: em DEFINER o
+-- current_user viraria o dono da função para todo mundo (ver
+-- 20260414_fix_prevent_super_admin_escalation.sql). Não usamos auth.uid() IS
+-- NULL porque o SQL Editor/funções DEFINER podem rodar com claims de usuário
+-- setadas (o script de verificação faz isso) e ainda assim são servidor.
+-- Fluxos manuais atuais (upload, marcar emitida externamente, cancelar,
+-- substituir, ajustar tooth_index) não tocam nesses campos.
+CREATE OR REPLACE FUNCTION public.nfse_documents_server_fields_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+BEGIN
+  IF current_user NOT IN ('authenticated', 'anon') THEN
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.environment IS DISTINCT FROM 'production'
+       OR NEW.issuer_id IS NOT NULL
+       OR NEW.dps_id IS NOT NULL
+       OR NEW.dps_number IS NOT NULL
+       OR NEW.access_key IS NOT NULL
+       OR NEW.status IN ('processing', 'pending_check', 'rejected') THEN
+      RAISE EXCEPTION 'nfse_documents: ambiente e campos da emissão só podem ser definidos pelo servidor'
+        USING ERRCODE = '42501';
+    END IF;
+  ELSE
+    IF (NEW.environment, NEW.issuer_id, NEW.dps_id, NEW.dps_number, NEW.access_key,
+        NEW.last_attempt_at, NEW.rejection_code, NEW.rejection_message)
+       IS DISTINCT FROM
+       (OLD.environment, OLD.issuer_id, OLD.dps_id, OLD.dps_number, OLD.access_key,
+        OLD.last_attempt_at, OLD.rejection_code, OLD.rejection_message)
+       OR (NEW.status IS DISTINCT FROM OLD.status
+           AND (OLD.status IN ('processing', 'pending_check', 'rejected')
+                OR NEW.status IN ('processing', 'pending_check', 'rejected'))) THEN
+      RAISE EXCEPTION 'nfse_documents: ambiente e campos da emissão só podem ser alterados pelo servidor'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_nfse_documents_server_fields_guard ON public.nfse_documents;
+CREATE TRIGGER trg_nfse_documents_server_fields_guard
+  BEFORE INSERT OR UPDATE ON public.nfse_documents
+  FOR EACH ROW EXECUTE FUNCTION public.nfse_documents_server_fields_guard();
+
 -- ------------------------------------------------------------
 -- 8) nfse_reserve_dps — reserva o próximo número de DPS e cria a nota
 --    em 'processing'. Só service role (edge function nfse-emit).

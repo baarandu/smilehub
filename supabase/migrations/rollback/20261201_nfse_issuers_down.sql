@@ -357,6 +357,9 @@ BEGIN
   END IF;
 END $$;
 
+DROP TRIGGER IF EXISTS trg_nfse_documents_server_fields_guard ON public.nfse_documents;
+DROP FUNCTION IF EXISTS public.nfse_documents_server_fields_guard();
+
 DROP INDEX IF EXISTS public.idx_nfse_invoice_number_per_clinic_env;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_nfse_invoice_number_per_clinic
   ON public.nfse_documents (clinic_id, invoice_number)

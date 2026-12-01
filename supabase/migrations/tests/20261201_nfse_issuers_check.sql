@@ -35,6 +35,8 @@ DECLARE
   v_res2 record;
   v_doc record;
   v_failed boolean;
+  v_note uuid;
+  v_rows int;
 BEGIN
   -- ----------------------------------------------------------
   -- 1) Objetos existem
@@ -429,6 +431,90 @@ BEGIN
   EXCEPTION WHEN check_violation THEN v_failed := true;
   END;
   IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: aceitou status=foo em nfse_documents'; END IF;
+
+  -- ----------------------------------------------------------
+  -- 7b) Só o servidor altera ambiente e campos da emissão
+  --     (simula o app: SET ROLE authenticated + JWT do membro)
+  -- ----------------------------------------------------------
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgrelid = 'public.nfse_documents'::regclass
+      AND tgname = 'trg_nfse_documents_server_fields_guard' AND NOT tgisinternal
+  ) THEN
+    RAISE EXCEPTION 'FALHA: trigger trg_nfse_documents_server_fields_guard não existe';
+  END IF;
+
+  PERFORM set_config('request.jwt.claim.sub', v_user::text, true);
+  PERFORM set_config('request.jwt.claim.role', 'authenticated', true);
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user, 'role', 'authenticated')::text, true);
+  EXECUTE 'SET LOCAL ROLE authenticated';
+
+  -- upload manual normal continua funcionando
+  INSERT INTO public.nfse_documents (clinic_id, invoice_number, issue_date, service_value, created_by)
+  VALUES (v_clinic, 'CHECK-MANUAL-1', current_date, 10, v_user)
+  RETURNING id INTO v_note;
+  UPDATE public.nfse_documents SET notes = 'check' WHERE id = v_note;
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  IF v_rows <> 1 THEN RAISE EXCEPTION 'FALHA: membro não conseguiu editar a própria nota manual'; END IF;
+
+  v_failed := false;
+  BEGIN
+    UPDATE public.nfse_documents SET environment = 'test' WHERE id = v_note;
+  EXCEPTION WHEN insufficient_privilege THEN v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: authenticated alterou environment'; END IF;
+
+  v_failed := false;
+  BEGIN
+    UPDATE public.nfse_documents SET dps_id = 'CHECKDPS' WHERE id = v_note;
+  EXCEPTION WHEN insufficient_privilege THEN v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: authenticated alterou dps_id'; END IF;
+
+  v_failed := false;
+  BEGIN
+    UPDATE public.nfse_documents SET status = 'rejected' WHERE id = v_note;
+  EXCEPTION WHEN insufficient_privilege THEN v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: authenticated pôs status rejected'; END IF;
+
+  v_failed := false;
+  BEGIN
+    INSERT INTO public.nfse_documents (clinic_id, invoice_number, issue_date, service_value, environment)
+    VALUES (v_clinic, 'CHECK-MANUAL-TEST', current_date, 10, 'test');
+  EXCEPTION WHEN insufficient_privilege THEN v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: authenticated inseriu nota com environment=test'; END IF;
+
+  v_failed := false;
+  BEGIN
+    INSERT INTO public.nfse_documents (clinic_id, invoice_number, issue_date, service_value, status)
+    VALUES (v_clinic, 'CHECK-MANUAL-PROC', current_date, 10, 'processing');
+  EXCEPTION WHEN insufficient_privilege THEN v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: authenticated inseriu nota em processing'; END IF;
+
+  -- cancelar nota manual continua funcionando
+  UPDATE public.nfse_documents SET status = 'canceled', canceled_at = now() WHERE id = v_note;
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  IF v_rows <> 1 THEN RAISE EXCEPTION 'FALHA: membro não conseguiu cancelar a nota manual'; END IF;
+
+  -- servidor (service_role, sem JWT de usuário) pode
+  EXECUTE 'RESET ROLE';
+  PERFORM set_config('request.jwt.claim.sub', '', true);
+  PERFORM set_config('request.jwt.claim.role', 'service_role', true);
+  PERFORM set_config('request.jwt.claims', json_build_object('role', 'service_role')::text, true);
+  EXECUTE 'SET LOCAL ROLE service_role';
+  UPDATE public.nfse_documents SET environment = 'test', dps_id = 'CHECKDPS-SRV' WHERE id = v_note;
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  IF v_rows <> 1 THEN RAISE EXCEPTION 'FALHA: service_role não conseguiu alterar environment'; END IF;
+  EXECUTE 'RESET ROLE';
+
+  DELETE FROM public.nfse_documents WHERE id = v_note;
+  -- volta às claims do membro (usadas pelas RPCs da seção 8)
+  PERFORM set_config('request.jwt.claim.sub', v_user::text, true);
+  PERFORM set_config('request.jwt.claim.role', 'authenticated', true);
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user, 'role', 'authenticated')::text, true);
 
   -- ----------------------------------------------------------
   -- 8) Nota de TESTE não aparece em nenhum relatório/pendência/checklist
