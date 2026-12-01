@@ -108,7 +108,11 @@ BEGIN
     'public.ai_get_next_appointment(uuid,uuid)',
     'public.ai_get_next_appointment(uuid,text)',
     'public.ai_confirm_appointment(uuid,uuid)',
-    'public.ai_get_tomorrow_appointments(uuid)'
+    'public.ai_get_tomorrow_appointments(uuid)',
+    -- lembretes / recuperação de leads (edge functions com service_role)
+    'public.ai_get_due_reminders(integer)',
+    'public.ai_get_stale_leads(integer)',
+    'public.ai_mark_awaiting_followup(uuid)'
   ] LOOP
     sig := to_regprocedure(f);
     IF sig IS NULL THEN

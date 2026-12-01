@@ -112,5 +112,19 @@ BEGIN
     IF sig IS NULL THEN CONTINUE; END IF;
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO PUBLIC, anon, authenticated, service_role', sig);
   END LOOP;
+  -- estas 3 estavam fechadas para anon em prod (só authenticated + service_role)
+  FOREACH f IN ARRAY ARRAY[
+    'public.ai_get_due_reminders(integer)',
+    'public.ai_get_stale_leads(integer)',
+    'public.ai_mark_awaiting_followup(uuid)'
+  ] LOOP
+    sig := to_regprocedure(f);
+    IF sig IS NULL THEN CONTINUE; END IF;
+    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO authenticated, service_role', sig);
+  ] LOOP
+    sig := to_regprocedure(f);
+    IF sig IS NULL THEN CONTINUE; END IF;
+    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO PUBLIC, anon, authenticated, service_role', sig);
+  END LOOP;
 END $$;
 COMMIT;
