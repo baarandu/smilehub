@@ -6,19 +6,26 @@ import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Loader2, FileCheck2, AlertTriangle } from 'lucide-react';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from '@/components/ui/command';
+import { Loader2, FileCheck2, AlertTriangle, ChevronsUpDown } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { useClinic } from '@/contexts/ClinicContext';
 import { incomeTaxService } from '@/services/incomeTaxService';
 import { NfseFunctionError } from '@/services/nfseIssuers';
 import {
   useNfseIssuer, useSaveNfseIssuer, useUploadNfseCertificate, useVerifyNfseIssuer,
-  useEmitNfseTest, useCancelNfseTest,
+  useEmitNfseTest, useCancelNfseTest, useNfseTestNotes,
 } from '@/hooks/useNfseIssuer';
 import type { NfseIssuer, NfseIssuerInput, NfsePersonKind } from '@/types/nfseIssuer';
 import { nextStepFor, statusLabel, certDaysLeft } from './nfseIssuerStatus';
 import { nfseErrorMessage } from './nfseErrorMessages';
 import { NfseCertificateUpload } from './NfseCertificateUpload';
+import { loadMunicipios, findMunicipioCode, isKnownMunicipio, normalizeUf, type Municipio } from './municipios';
+
+const NOTE_STATUS: Record<string, string> = {
+  issued: 'Emitida', pending_check: 'Em verificação', rejected: 'Rejeitada', canceled: 'Cancelada', processing: 'Processando',
+};
 
 const UFS = ['AC','AL','AP','AM','BA','CE','DF','ES','GO','MA','MT','MS','MG','PA','PB','PR','PE','PI','RJ','RN','RS','RO','RR','SC','SP','SE','TO'];
 const digits = (s: string) => s.replace(/\D/g, '');
@@ -84,12 +91,16 @@ function toInput(f: FormState): NfseIssuerInput {
 const FISCAL_KEYS: (keyof FormState)[] = ['city_ibge_code', 'municipal_registration', 'document', 'person_kind', 'holder_cpf'];
 const NOTE_KEYS: (keyof FormState)[] = ['tax_regime', 'simples_anexo', 'special_regime', 'service_code', 'iss_rate', 'default_description'];
 
-export function fiscalChangeWarning(status: string, saved: FormState, cur: FormState): string | null {
+export function fiscalChangeWarning(status: string, saved: FormState, cur: FormState, hasCert = false): string | null {
   const norm = (k: keyof FormState, f: FormState) => (k === 'document' || k === 'holder_cpf' ? digits(f[k]) : f[k].trim());
-  if (status === 'verified' || status === 'test_ok') {
-    if (FISCAL_KEYS.some((k) => norm(k, saved) !== norm(k, cur))) return 'Isso exigirá nova verificação e nova nota de teste.';
+  const changed = (keys: (keyof FormState)[]) => keys.some((k) => norm(k, saved) !== norm(k, cur));
+  if (hasCert && changed(['document', 'person_kind', 'holder_cpf'])) {
+    return 'Isso apagará o certificado enviado e exigirá novo envio, nova verificação e nova nota de teste.';
   }
-  if (status === 'test_ok' && NOTE_KEYS.some((k) => norm(k, saved) !== norm(k, cur))) return 'Isso exigirá nova nota de teste.';
+  if ((status === 'verified' || status === 'test_ok') && changed(FISCAL_KEYS)) {
+    return 'Isso exigirá nova verificação e nova nota de teste.';
+  }
+  if (status === 'test_ok' && changed(NOTE_KEYS)) return 'Isso exigirá nova nota de teste.';
   return null;
 }
 
@@ -116,6 +127,14 @@ export function NfseIssuerSettings() {
   const [form, setForm] = useState<FormState>(EMPTY);
   const [loadedId, setLoadedId] = useState<string | null | undefined>(undefined);
   const [profileApplied, setProfileApplied] = useState(false);
+  const [municipios, setMunicipios] = useState<Municipio[] | null>(null);
+  const [cityOpen, setCityOpen] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    loadMunicipios().then((l) => { if (alive) setMunicipios(l); }).catch(() => { /* sem lista: município não pode ser salvo */ });
+    return () => { alive = false; };
+  }, []);
 
   // sincroniza o formulário com o emissor salvo (uma vez por emissor)
   useEffect(() => {
@@ -128,8 +147,9 @@ export function NfseIssuerSettings() {
 
   // pré-preenche do perfil fiscal só quando ainda não há emissor
   useEffect(() => {
-    if (issuer || profileApplied || !profile) return;
+    if (issuer || profileApplied || !profile || !municipios) return;
     setProfileApplied(true);
+    const uf = normalizeUf(profile.pf_state, UFS);
     setForm((f) => {
       const pj = profile.pj_enabled || !!profile.pj_cnpj;
       return {
@@ -140,21 +160,22 @@ export function NfseIssuerSettings() {
         legal_name: profile.pj_razao_social ?? '',
         tax_regime: REGIME_MAP[profile.pj_regime_tributario ?? ''] ?? f.tax_regime,
         simples_anexo: ANEXO_MAP[profile.simples_anexo as string] ?? '',
-        address_uf: profile.pf_state ?? '',
+        address_uf: uf,
+        city_ibge_code: (uf && findMunicipioCode(municipios, profile.pf_city ?? '', uf)) || '',
       };
     });
-  }, [profile, issuer, profileApplied]);
+  }, [profile, issuer, profileApplied, municipios]);
 
   const set = <K extends keyof FormState>(k: K, v: FormState[K]) => setForm((f) => ({ ...f, [k]: v }));
 
-  const cityInvalid = form.city_ibge_code !== '' && !/^\d{7}$/.test(form.city_ibge_code);
+  const cityInvalid = form.city_ibge_code !== '' && (!municipios || !isKnownMunicipio(municipios, form.city_ibge_code));
   const docLen = form.person_kind === 'pf' ? 11 : 14;
   const docInvalid = digits(form.document).length !== docLen;
   const holderInvalid = form.person_kind === 'pfae' && digits(form.holder_cpf).length !== 11;
   const formInvalid = cityInvalid || docInvalid || holderInvalid || !form.legal_name.trim() || !/^\d{6}$/.test(form.service_code);
 
   const warning = useMemo(
-    () => (issuer ? fiscalChangeWarning(issuer.status, fromIssuer(issuer), form) : null),
+    () => (issuer ? fiscalChangeWarning(issuer.status, fromIssuer(issuer), form, !!issuer.cert_valid_until) : null),
     [issuer, form],
   );
 
@@ -194,8 +215,8 @@ export function NfseIssuerSettings() {
   const [amount, setAmount] = useState('1,00');
   const [competence, setCompetence] = useState(currentMonth());
   const [description, setDescription] = useState('');
-  const [testDocId, setTestDocId] = useState<string | null>(null);
-  const [testState, setTestState] = useState<string | null>(null);
+  const { data: testNotes = [] } = useNfseTestNotes(clinicId, issuer?.id);
+  const [cancelId, setCancelId] = useState<string | null>(null);
   const [justificativa, setJustificativa] = useState('');
   const [noteMsg, setNoteMsg] = useState<string | null>(null);
 
@@ -214,27 +235,22 @@ export function NfseIssuerSettings() {
         issuerId: issuer!.id, takerCpf: digits(takerCpf), takerName: takerName.trim(), description: description.trim(),
         amount: Math.round(amountNumber * 100) / 100, competence: `${competence}-01`,
       });
-      setTestDocId(r.document_id);
-      setTestState(r.status);
       if (r.status === 'pending_check') setNoteMsg(nfseErrorMessage({ code: 'pending_check' }));
       else if (r.status === 'rejected') setNoteMsg(nfseErrorMessage({ code: 'verify_rejected', codes: r.codes }));
       else setNoteMsg('Nota de teste emitida (sem validade fiscal).');
     } catch (e) {
-      if (e instanceof NfseFunctionError && e.payload.code === 'government_unavailable') {
-        const id = (e.payload as { document_id?: string }).document_id;
-        if (id) { setTestDocId(id); setTestState('pending_check'); }
-      }
       setNoteMsg(e instanceof NfseFunctionError ? nfseErrorMessage(e.payload) : nfseErrorMessage({ code: 'internal_error' }));
     }
   };
 
   const justOk = justificativa.trim().length >= 15 && justificativa.trim().length <= 255;
   const handleCancel = async () => {
-    if (!testDocId) return;
+    if (!cancelId) return;
     setNoteMsg(null);
     try {
-      await cancel.mutateAsync({ documentId: testDocId, justificativa: justificativa.trim() });
-      setTestState('canceled');
+      await cancel.mutateAsync({ documentId: cancelId, justificativa: justificativa.trim() });
+      setCancelId(null);
+      setJustificativa('');
       setNoteMsg('Nota de teste cancelada.');
     } catch (e) {
       setNoteMsg(e instanceof NfseFunctionError ? nfseErrorMessage(e.payload) : nfseErrorMessage({ code: 'internal_error' }));
@@ -289,18 +305,43 @@ export function NfseIssuerSettings() {
             <Input id="nfse-im" value={form.municipal_registration} onChange={(e) => set('municipal_registration', e.target.value)} />
           </div>
           <div className="space-y-1">
-            <Label htmlFor="nfse-ibge">Código IBGE do município</Label>
-            <Input id="nfse-ibge" inputMode="numeric" maxLength={7} value={form.city_ibge_code}
-              onChange={(e) => set('city_ibge_code', digits(e.target.value))} />
-            <p className="text-xs text-muted-foreground">Código IBGE do município (7 dígitos) — consulte em ibge.gov.br/cidades</p>
-            {cityInvalid && <p role="alert" className="text-xs text-destructive">O código IBGE deve ter 7 dígitos.</p>}
-          </div>
-          <div className="space-y-1">
-            <Label>UF (apenas exibição)</Label>
-            <Select value={form.address_uf} onValueChange={(v) => set('address_uf', v)}>
+            <Label>UF</Label>
+            <Select value={form.address_uf} onValueChange={(v) => setForm((f) => ({
+              ...f, address_uf: v,
+              city_ibge_code: municipios?.find((m) => m[0] === f.city_ibge_code)?.[2] === v ? f.city_ibge_code : '',
+            }))}>
               <SelectTrigger aria-label="UF"><SelectValue placeholder="UF" /></SelectTrigger>
               <SelectContent>{UFS.map((u) => <SelectItem key={u} value={u}>{u}</SelectItem>)}</SelectContent>
             </Select>
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="nfse-city">Município</Label>
+            <Popover open={cityOpen} onOpenChange={setCityOpen}>
+              <PopoverTrigger asChild>
+                <Button id="nfse-city" type="button" variant="outline" role="combobox" aria-expanded={cityOpen}
+                  disabled={!form.address_uf || !municipios} className="w-full justify-between font-normal">
+                  {municipios?.find((m) => m[0] === form.city_ibge_code)?.[1]
+                    ?? (form.city_ibge_code || (municipios ? 'Selecione o município' : 'Carregando...'))}
+                  <ChevronsUpDown className="h-4 w-4 opacity-50" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent className="p-0 w-[var(--radix-popover-trigger-width)]">
+                <Command>
+                  <CommandInput placeholder="Buscar município" />
+                  <CommandList>
+                    <CommandEmpty>Nenhum município encontrado.</CommandEmpty>
+                    {(municipios ?? []).filter((m) => m[2] === form.address_uf).map((m) => (
+                      <CommandItem key={m[0]} value={`${m[1]} ${m[0]}`}
+                        onSelect={() => { set('city_ibge_code', m[0]); setCityOpen(false); }}>
+                        {m[1]}
+                      </CommandItem>
+                    ))}
+                  </CommandList>
+                </Command>
+              </PopoverContent>
+            </Popover>
+            {form.city_ibge_code && <p className="text-xs text-muted-foreground">Código IBGE: {form.city_ibge_code}</p>}
+            {cityInvalid && <p role="alert" className="text-xs text-destructive">Município inválido: escolha um da lista.</p>}
           </div>
           {form.person_kind === 'pj' && (
             <div className="space-y-1">
@@ -418,12 +459,29 @@ export function NfseIssuerSettings() {
                   Emitir nota de teste
                 </Button>
                 {noteMsg && <p role="status" className="text-sm">{noteMsg}</p>}
-                {testDocId && testState !== 'canceled' && testState !== 'rejected' && (
+                {testNotes.length > 0 && (
+                  <ul className="space-y-2 pt-2 border-t text-sm" aria-label="Notas de teste">
+                    {testNotes.map((n) => (
+                      <li key={n.id} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          {NOTE_STATUS[n.status] ?? n.status} — {new Date(n.created_at).toLocaleDateString('pt-BR')}
+                          {n.dps_id ? <span className="text-xs text-muted-foreground"> — {n.dps_id}</span> : null}
+                        </span>
+                        {n.status === 'issued' && (
+                          <Button type="button" size="sm" variant="outline" onClick={() => { setCancelId(n.id); setJustificativa(''); }}>
+                            Cancelar
+                          </Button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {cancelId && (
                   <div className="space-y-2 pt-2 border-t">
                     <Label htmlFor="nfse-just">Justificativa do cancelamento (15 a 255 caracteres)</Label>
                     <Input id="nfse-just" value={justificativa} onChange={(e) => setJustificativa(e.target.value)} />
                     <Button type="button" variant="outline" onClick={handleCancel} disabled={!justOk || cancel.isPending}>
-                      Cancelar nota de teste
+                      Confirmar cancelamento
                     </Button>
                   </div>
                 )}

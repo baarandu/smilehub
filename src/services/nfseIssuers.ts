@@ -4,6 +4,15 @@ import type {
 } from '@/types/nfseIssuer';
 
 /** Erro de uma edge function NFS-e, com o `code` do servidor. */
+export interface NfseTestNote {
+  id: string;
+  status: string;
+  dps_id: string | null;
+  access_key: string | null;
+  created_at: string;
+  rejection_code: string | null;
+}
+
 export class NfseFunctionError extends Error {
   constructor(public readonly payload: NfseApiError, public readonly httpStatus?: number) {
     super(payload.code);
@@ -40,6 +49,19 @@ export const nfseIssuersService = {
       .maybeSingle();
     if (error) throw error;
     return (data as NfseIssuer | null) ?? null;
+  },
+
+  async listTestNotes(issuerId: string): Promise<NfseTestNote[]> {
+    // nfse_documents ainda não está em types/database.ts
+    const { data, error } = await (supabase as unknown as { from: (t: string) => any })
+      .from('nfse_documents')
+      .select('id, status, dps_id, access_key, created_at, rejection_code')
+      .eq('environment', 'test')
+      .eq('issuer_id', issuerId)
+      .order('created_at', { ascending: false })
+      .limit(5);
+    if (error) throw error;
+    return (data ?? []) as NfseTestNote[];
   },
 
   async create(clinicId: string, input: NfseIssuerInput): Promise<NfseIssuer> {

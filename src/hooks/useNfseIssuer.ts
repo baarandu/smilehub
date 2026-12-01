@@ -54,3 +54,12 @@ export function useCancelNfseTest(clinicId: string | null | undefined) {
     onSettled: () => qc.invalidateQueries({ queryKey: key(clinicId) }),
   });
 }
+
+export function useNfseTestNotes(clinicId: string | null | undefined, issuerId: string | undefined) {
+  return useQuery({
+    // sob o prefixo de key(): o invalidate das mutações também recarrega a lista
+    queryKey: [...key(clinicId), 'test-notes', issuerId],
+    queryFn: () => nfseIssuersService.listTestNotes(issuerId!),
+    enabled: !!issuerId,
+  });
+}
