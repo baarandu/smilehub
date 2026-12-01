@@ -29,8 +29,12 @@ export type IssuerRow = {
 };
 
 const ADMIN_ROLES = ["owner", "admin"];
+const NFSE_FEATURE = "nfse";
 
-/** Carrega o emissor e exige owner/admin na clínica DO EMISSOR. Inexistente, alheio ou sem papel: mesmo erro. */
+/**
+ * Carrega o emissor, exige owner/admin na clínica DO EMISSOR e o recurso "nfse" liberado para essa clínica.
+ * Inexistente, alheio, sem papel ou clínica sem o recurso: mesmo erro.
+ */
 export async function loadIssuerForAdmin(
   // deno-lint-ignore no-explicit-any
   supabase: any,
@@ -53,6 +57,17 @@ export async function loadIssuerForAdmin(
   if (memberError || !membership) throw new IssuerAccessError();
   const roles: string[] = membership.roles || (membership.role ? [membership.role] : []);
   if (!roles.some((r) => ADMIN_ROLES.includes(r))) throw new IssuerAccessError();
+
+  // Recurso liberado por clínica (clinic_features). Sem a flag — ou erro ao lê-la — é o mesmo 403 de
+  // emissor alheio: não revela que o emissor existe. Roda antes de qualquer leitura de credencial,
+  // parse de arquivo, escrita ou chamada ao governo nas 4 funções (todas passam por aqui).
+  const { data: feature, error: featureError } = await supabase
+    .from("clinic_features")
+    .select("clinic_id")
+    .eq("clinic_id", issuer.clinic_id)
+    .eq("feature", NFSE_FEATURE)
+    .maybeSingle();
+  if (featureError || !feature) throw new IssuerAccessError();
   return issuer as IssuerRow;
 }
 

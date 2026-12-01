@@ -37,6 +37,7 @@ DECLARE
   v_failed boolean;
   v_note uuid;
   v_rows int;
+  v_flag_existed boolean;
 BEGIN
   -- ----------------------------------------------------------
   -- 1) Objetos existem
@@ -143,6 +144,63 @@ BEGIN
   END IF;
 
   -- ----------------------------------------------------------
+  -- 2b) clinic_features — recurso liberado por clínica
+  --     RLS ligada, só a policy de SELECT para membros, nenhuma de
+  --     escrita; anon/authenticated sem INSERT/UPDATE/DELETE.
+  -- ----------------------------------------------------------
+  IF to_regclass('public.clinic_features') IS NULL THEN
+    RAISE EXCEPTION 'FALHA: tabela clinic_features não existe';
+  END IF;
+  IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = 'public.clinic_features'::regclass) THEN
+    RAISE EXCEPTION 'FALHA: RLS desligada em clinic_features';
+  END IF;
+  SELECT count(*) INTO v_cnt FROM pg_policies
+  WHERE schemaname = 'public' AND tablename = 'clinic_features' AND cmd <> 'SELECT';
+  IF v_cnt <> 0 THEN
+    RAISE EXCEPTION 'FALHA: clinic_features tem % policies de escrita (esperado 0)', v_cnt;
+  END IF;
+  SELECT count(*) INTO v_cnt FROM pg_policies
+  WHERE schemaname = 'public' AND tablename = 'clinic_features' AND cmd = 'SELECT';
+  IF v_cnt <> 1 THEN
+    RAISE EXCEPTION 'FALHA: clinic_features tem % policies de SELECT (esperado 1)', v_cnt;
+  END IF;
+  IF has_table_privilege('authenticated', 'public.clinic_features', 'INSERT')
+     OR has_table_privilege('authenticated', 'public.clinic_features', 'UPDATE')
+     OR has_table_privilege('authenticated', 'public.clinic_features', 'DELETE')
+     OR has_table_privilege('anon', 'public.clinic_features', 'INSERT')
+     OR has_table_privilege('anon', 'public.clinic_features', 'UPDATE')
+     OR has_table_privilege('anon', 'public.clinic_features', 'DELETE') THEN
+    RAISE EXCEPTION 'FALHA: anon/authenticated podem escrever em clinic_features';
+  END IF;
+  IF NOT has_table_privilege('authenticated', 'public.clinic_features', 'SELECT') THEN
+    RAISE EXCEPTION 'FALHA: authenticated sem SELECT em clinic_features';
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'public' AND table_name = 'clinic_features'
+               AND column_name = 'clinic_id' AND column_default IS NOT NULL) THEN
+    RAISE EXCEPTION 'FALHA: clinic_features.clinic_id tem DEFAULT';
+  END IF;
+  IF to_regprocedure('public.clinic_has_feature(uuid,text)') IS NULL THEN
+    RAISE EXCEPTION 'FALHA: função clinic_has_feature(uuid, text) não existe';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_proc
+    WHERE oid = 'public.clinic_has_feature(uuid,text)'::regprocedure
+      AND prosecdef AND provolatile = 's'
+      AND prorettype = 'boolean'::regtype
+      AND proconfig @> ARRAY['search_path=public']
+  ) THEN
+    RAISE EXCEPTION 'FALHA: clinic_has_feature deve ser boolean STABLE SECURITY DEFINER com search_path=public';
+  END IF;
+  IF NOT has_function_privilege('authenticated', 'public.clinic_has_feature(uuid,text)', 'execute')
+     OR NOT has_function_privilege('service_role', 'public.clinic_has_feature(uuid,text)', 'execute') THEN
+    RAISE EXCEPTION 'FALHA: authenticated/service_role não podem executar clinic_has_feature';
+  END IF;
+  IF has_function_privilege('anon', 'public.clinic_has_feature(uuid,text)', 'execute') THEN
+    RAISE EXCEPTION 'FALHA: anon pode executar clinic_has_feature';
+  END IF;
+
+  -- ----------------------------------------------------------
   -- 3) Escolhe clínica/membro e um pagamento hoje listado como "sem NFS-e"
   -- ----------------------------------------------------------
   FOR v_ft IN
@@ -178,6 +236,63 @@ BEGIN
     PERFORM set_config('request.jwt.claim.sub', v_user::text, true);
     PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user, 'role', 'authenticated')::text, true);
     RAISE NOTICE 'AVISO: nenhum pagamento "sem NFS-e" encontrado; teste de invisibilidade da nota de teste PULADO';
+  END IF;
+
+  -- ----------------------------------------------------------
+  -- 3b) clinic_features na prática (tudo desfeito pelo ROLLBACK final)
+  -- ----------------------------------------------------------
+  v_flag_existed := EXISTS (SELECT 1 FROM public.clinic_features
+                            WHERE clinic_id = v_clinic AND feature = 'nfse');
+  DELETE FROM public.clinic_features WHERE clinic_id = v_clinic AND feature = 'nfse';
+  IF public.clinic_has_feature(v_clinic, 'nfse') THEN
+    RAISE EXCEPTION 'FALHA: clinic_has_feature true sem a flag';
+  END IF;
+  INSERT INTO public.clinic_features (clinic_id, feature) VALUES (v_clinic, 'nfse');
+  IF NOT public.clinic_has_feature(v_clinic, 'nfse') THEN
+    RAISE EXCEPTION 'FALHA: clinic_has_feature false com a flag';
+  END IF;
+  IF public.clinic_has_feature(v_clinic, 'outra') THEN
+    RAISE EXCEPTION 'FALHA: clinic_has_feature true para recurso não liberado';
+  END IF;
+  v_failed := false;
+  BEGIN
+    INSERT INTO public.clinic_features (clinic_id, feature) VALUES (v_clinic, 'outra');
+  EXCEPTION WHEN check_violation THEN v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: clinic_features aceitou feature fora da lista'; END IF;
+
+  -- como o app (membro autenticado): lê a própria flag, não escreve
+  PERFORM set_config('request.jwt.claim.sub', v_user::text, true);
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user, 'role', 'authenticated')::text, true);
+  EXECUTE 'SET LOCAL ROLE authenticated';
+  SELECT count(*) INTO v_cnt FROM public.clinic_features WHERE clinic_id = v_clinic AND feature = 'nfse';
+  IF v_cnt <> 1 THEN RAISE EXCEPTION 'FALHA: membro não enxerga a flag da própria clínica'; END IF;
+  IF NOT public.clinic_has_feature(v_clinic, 'nfse') THEN
+    RAISE EXCEPTION 'FALHA: clinic_has_feature como authenticated deu false';
+  END IF;
+  v_failed := false;
+  BEGIN
+    INSERT INTO public.clinic_features (clinic_id, feature) VALUES (v_clinic, 'nfse')
+    ON CONFLICT DO NOTHING;
+  EXCEPTION WHEN insufficient_privilege THEN v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: authenticated conseguiu INSERT em clinic_features'; END IF;
+  v_failed := false;
+  BEGIN
+    DELETE FROM public.clinic_features WHERE clinic_id = v_clinic;
+  EXCEPTION WHEN insufficient_privilege THEN v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: authenticated conseguiu DELETE em clinic_features'; END IF;
+  v_failed := false;
+  BEGIN
+    UPDATE public.clinic_features SET enabled_at = now() WHERE clinic_id = v_clinic;
+  EXCEPTION WHEN insufficient_privilege THEN v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'FALHA: authenticated conseguiu UPDATE em clinic_features'; END IF;
+  EXECUTE 'RESET ROLE';
+
+  IF NOT v_flag_existed THEN
+    DELETE FROM public.clinic_features WHERE clinic_id = v_clinic AND feature = 'nfse';
   END IF;
 
   -- ----------------------------------------------------------

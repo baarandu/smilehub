@@ -138,6 +138,7 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
 
     let ctx;
     try {
+      // Papel owner/admin e recurso "nfse" da clínica checados no helper, antes de ler a credencial/reservar.
       ctx = await loadIssuerContext(supabase, body.issuerId, user.id, deps.keyB64);
     } catch (e) {
       if (e instanceof IssuerAccessError) return json(403, { code: "forbidden" });

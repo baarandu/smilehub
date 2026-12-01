@@ -7,6 +7,7 @@
 -- e conferir com as premissas abaixo. Reversão:
 -- supabase/migrations/rollback/20261201_nfse_issuers_down.sql.
 -- Depois de aplicar: supabase/migrations/tests/20261201_nfse_issuers_check.sql.
+-- Para liberar o recurso a uma clínica: supabase/migrations/tests/20261201_nfse_enable_clinic.sql.
 --
 -- Só aditiva para os dados existentes: toda nota atual recebe
 -- environment='production' pelo default e nenhuma muda de categoria.
@@ -827,5 +828,60 @@ AS $$
 $$;
 
 GRANT EXECUTE ON FUNCTION public.get_nfse_report_by_dentist(uuid, int, int) TO authenticated;
+
+-- ------------------------------------------------------------
+-- 10) clinic_features — recursos liberados por clínica
+--     Fase 1: a seção "Emissão de NFS-e" e as edge functions nfse-*
+--     só funcionam para clínicas com a flag 'nfse'. Liberar outra
+--     clínica = inserir uma linha (SQL Editor; ver
+--     tests/20261201_nfse_enable_clinic.sql), sem deploy.
+--     RLS ligada: membros só LEEM a flag da própria clínica. NENHUMA
+--     policy de escrita e sem INSERT/UPDATE/DELETE para anon/authenticated:
+--     só o SQL Editor (postgres) e o service_role gravam.
+--     clinic_id sem DEFAULT (ver default legado get_user_clinic_id()).
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.clinic_features (
+  clinic_id uuid NOT NULL REFERENCES public.clinics(id) ON DELETE CASCADE,
+  feature text NOT NULL CHECK (feature IN ('nfse')),
+  enabled_at timestamptz NOT NULL DEFAULT now(),
+  enabled_by uuid NULL,
+  PRIMARY KEY (clinic_id, feature)
+);
+
+-- garante que nenhum default de clinic_id foi herdado
+ALTER TABLE public.clinic_features ALTER COLUMN clinic_id DROP DEFAULT;
+
+ALTER TABLE public.clinic_features ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS clinic_features_select_member ON public.clinic_features;
+CREATE POLICY clinic_features_select_member
+  ON public.clinic_features FOR SELECT
+  TO authenticated
+  USING (public.user_is_clinic_member(auth.uid(), clinic_id));
+
+REVOKE ALL ON public.clinic_features FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON public.clinic_features TO authenticated;
+GRANT ALL ON public.clinic_features TO service_role;
+
+COMMENT ON TABLE public.clinic_features IS
+  'Recursos liberados por clínica (ex.: nfse). Escrita só via SQL Editor/service role.';
+
+-- Consulta da flag sem depender de RLS (edge functions/SQL). Só diz se a
+-- clínica tem o recurso; não expõe mais nada.
+CREATE OR REPLACE FUNCTION public.clinic_has_feature(p_clinic_id uuid, p_feature text)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.clinic_features
+    WHERE clinic_id = p_clinic_id AND feature = p_feature
+  );
+$$;
+
+REVOKE ALL ON FUNCTION public.clinic_has_feature(uuid, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.clinic_has_feature(uuid, text) TO authenticated, service_role;
 
 COMMIT;

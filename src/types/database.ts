@@ -1302,6 +1302,35 @@ export type Database = {
           },
         ]
       }
+      clinic_features: {
+        Row: {
+          clinic_id: string
+          enabled_at: string
+          enabled_by: string | null
+          feature: "nfse"
+        }
+        Insert: {
+          clinic_id: string
+          enabled_at?: string
+          enabled_by?: string | null
+          feature: "nfse"
+        }
+        Update: {
+          clinic_id?: string
+          enabled_at?: string
+          enabled_by?: string | null
+          feature?: "nfse"
+        }
+        Relationships: [
+          {
+            foreignKeyName: "clinic_features_clinic_id_fkey"
+            columns: ["clinic_id"]
+            isOneToOne: false
+            referencedRelation: "clinics"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       clinic_invites: {
         Row: {
           clinic_id: string
@@ -3407,6 +3436,10 @@ export type Database = {
       generate_ai_secretary_prompt:
         | { Args: { p_clinic_id: string }; Returns: string }
         | { Args: { p_instance_name: string }; Returns: string }
+      clinic_has_feature: {
+        Args: { p_clinic_id: string; p_feature: string }
+        Returns: boolean
+      }
       get_ai_secretary_behavior: {
         Args: { p_clinic_id: string }
         Returns: Json

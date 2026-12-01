@@ -129,6 +129,10 @@ async function seed(status = "draft", withCred = true) {
     { id: ISSUER, clinic_id: CLINIC, status, ...base },
     { id: OTHER_ISSUER, clinic_id: OTHER_CLINIC, status: "draft", ...base },
   ];
+  db.tables.clinic_features = [
+    { clinic_id: CLINIC, feature: "nfse" },
+    { clinic_id: OTHER_CLINIC, feature: "nfse" },
+  ];
   db.tables.nfse_issuer_credentials = [];
   if (withCred) {
     const k = await encryptCredential(PRIV, ISSUER, "key", KEY);
@@ -330,6 +334,50 @@ Deno.test("loadIssuerForAdmin: admin ok; alheio, inexistente e não-admin lança
     let err: unknown;
     try {
       await loadIssuerForAdmin(db, id, u);
+    } catch (e) {
+      err = e;
+    }
+    assert(err instanceof IssuerAccessError);
+  }
+});
+
+// Registra as tabelas acessadas (para provar que nada além do necessário foi lido/escrito).
+function trackTables(db: { from: (t: string) => unknown }): string[] {
+  const seen: string[] = [];
+  const orig = db.from.bind(db);
+  db.from = (t: string) => {
+    seen.push(t);
+    return orig(t);
+  };
+  return seen;
+}
+
+Deno.test("clínica sem o recurso NFS-e: mesmo 403 de emissor alheio, credencial nunca lida, cliente nunca chamado", async () => {
+  const db = await seed();
+  const alheio = await run(db, req({ token: "tok-admin", body: { issuer_id: OTHER_ISSUER } }));
+  db.tables.clinic_features = [{ clinic_id: OTHER_CLINIC, feature: "nfse" }];
+  const tables = trackTables(db);
+  const r = await run(db, req({ token: "tok-admin" }));
+  assertEquals(r.status, 403);
+  assertEquals(r.text, alheio.text);
+  assertEquals(r.seen.calls, 0);
+  assertEquals(issuerStatus(db), "draft");
+  assertEquals(db.tables.audit_logs.length, 0);
+  assert(!tables.includes("nfse_issuer_credentials"));
+});
+
+Deno.test("loadIssuerForAdmin: sem flag nfse ou erro ao ler a flag → IssuerAccessError (falha fechada)", async () => {
+  const { loadIssuerForAdmin, IssuerAccessError } = await import("../_shared/nfse/issuerContext.ts");
+  for (const setup of [
+    (db: FakeSupabase) => (db.tables.clinic_features = []),
+    (db: FakeSupabase) => (db.tables.clinic_features = [{ clinic_id: CLINIC, feature: "nfse_x" }]),
+    (db: FakeSupabase) => (db.failOn = "clinic_features"),
+  ]) {
+    const db = await seed();
+    setup(db);
+    let err: unknown;
+    try {
+      await loadIssuerForAdmin(db, ISSUER, ADMIN);
     } catch (e) {
       err = e;
     }

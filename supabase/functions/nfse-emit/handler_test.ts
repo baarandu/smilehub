@@ -46,6 +46,10 @@ async function seed(status = "verified", extra: Record<string, unknown> = {}) {
     { id: ISSUER, clinic_id: CLINIC, status, ...base, ...extra },
     { id: OTHER_ISSUER, clinic_id: OTHER_CLINIC, status: "verified", ...base },
   ];
+  db.tables.clinic_features = [
+    { clinic_id: CLINIC, feature: "nfse" },
+    { clinic_id: OTHER_CLINIC, feature: "nfse" },
+  ];
   const k = await encryptCredential(keyPem, ISSUER, "key", KEY);
   const c = await encryptCredential(certPem, ISSUER, "chain", KEY);
   db.tables.nfse_issuer_credentials = [{
@@ -346,4 +350,32 @@ Deno.test("falha no upload do XML não desfaz a emissão (issued sem xml_url)", 
   assertEquals(onlyDoc(db).status, "issued");
   assertEquals(onlyDoc(db).access_key, CHAVE);
   assertEquals(onlyDoc(db).xml_url ?? null, null);
+});
+
+// Registra as tabelas acessadas (para provar que nada além do necessário foi lido/escrito).
+function trackTables(db: { from: (t: string) => unknown }): string[] {
+  const seen: string[] = [];
+  const orig = db.from.bind(db);
+  db.from = (t: string) => {
+    seen.push(t);
+    return orig(t);
+  };
+  return seen;
+}
+
+Deno.test("clínica sem o recurso NFS-e: mesmo 403 de emissor alheio, nada reservado, credencial nunca lida", async () => {
+  const db = await seed();
+  const alheio = await run(db, req({ token: "tok-admin", body: { ...BODY, issuer_id: OTHER_ISSUER } }), await ok());
+  db.tables.clinic_features = [{ clinic_id: OTHER_CLINIC, feature: "nfse" }];
+  const tables = trackTables(db);
+  const r = await run(db, req({ token: "tok-admin" }), await ok());
+  assertEquals(r.status, 403);
+  assertEquals(r.text, alheio.text);
+  assertEquals(db.rpcCalls.length, 0);
+  assertEquals(r.seen.calls, 0);
+  assertEquals(db.tables.nfse_documents.length, 0);
+  assertEquals(db.tables.audit_logs.length, 0);
+  assertEquals(db.updates.length, 0);
+  assertEquals(db.objects.size, 0);
+  assert(!tables.includes("nfse_issuer_credentials"));
 });

@@ -69,7 +69,8 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       return json(400, { code: "bad_request" });
     }
 
-    // 4) Emissor + papel owner/admin na clínica do emissor (inexistente ou alheio → mesmo 403)
+    // 4) Emissor + papel owner/admin + recurso "nfse" liberado na clínica do emissor
+    //    (inexistente, alheio ou clínica sem o recurso → mesmo 403). Antes de abrir o arquivo.
     let issuer: IssuerRow;
     try {
       issuer = await loadIssuerForAdmin(supabase, issuerId, user.id);

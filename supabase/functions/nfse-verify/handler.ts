@@ -60,6 +60,7 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
     }
     if (typeof issuerId !== "string" || !issuerId) return json(400, { code: "bad_request" });
 
+    // Papel owner/admin e recurso "nfse" da clínica checados no helper, antes de ler a credencial.
     let ctx;
     try {
       ctx = await loadIssuerContext(supabase, issuerId, user.id, deps.keyB64);

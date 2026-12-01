@@ -11,6 +11,7 @@ import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from '@
 import { Loader2, FileCheck2, AlertTriangle, ChevronsUpDown } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { useClinic } from '@/contexts/ClinicContext';
+import { useClinicFeature } from '@/hooks/useClinicFeature';
 import { incomeTaxService } from '@/services/incomeTaxService';
 import { NfseFunctionError } from '@/services/nfseIssuers';
 import {
@@ -109,7 +110,14 @@ function currentMonth(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
+/** Seção só aparece para clínicas com o recurso 'nfse' liberado (enquanto carrega, não renderiza). */
 export function NfseIssuerSettings() {
+  const { enabled } = useClinicFeature('nfse');
+  if (!enabled) return null;
+  return <NfseIssuerSettingsContent />;
+}
+
+function NfseIssuerSettingsContent() {
   const { clinicId } = useClinic();
   const { toast } = useToast();
   const { data: issuer, isLoading } = useNfseIssuer(clinicId);

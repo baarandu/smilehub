@@ -64,7 +64,8 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       .eq("id", documentId)
       .maybeSingle();
     if (docError) throw new Error("document_load_failed");
-    // Inexistente, manual (sem emissor), alheio ou sem papel: mesmo 403.
+    // Inexistente, manual (sem emissor), alheio, sem papel ou clínica sem o recurso "nfse": mesmo 403.
+    // Até aqui só houve leitura da nota; a flag é checada em loadIssuerContext antes de qualquer escrita.
     if (!doc || !doc.issuer_id) return forbidden();
 
     let ctx;

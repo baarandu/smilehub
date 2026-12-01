@@ -9,7 +9,8 @@
 -- ATENÇÃO — perda de dados intencional:
 --   * notas com environment='test' (notas de teste da produção restrita) são
 --     APAGADAS (não existiam antes; arquivos no bucket ficam órfãos);
---   * certificados cifrados, sequências de DPS e emissores são apagados.
+--   * certificados cifrados, sequências de DPS e emissores são apagados;
+--   * as liberações de recurso por clínica (clinic_features) são apagadas.
 -- Se existir nota de PRODUÇÃO com status novo (processing/pending_check/
 -- rejected), a reversão aborta: decidir o destino dessas notas antes.
 -- ============================================================
@@ -32,6 +33,10 @@ BEGIN
     END IF;
   END IF;
 END $$;
+
+-- 0) clinic_features e clinic_has_feature (flags por clínica — some a liberação do recurso)
+DROP FUNCTION IF EXISTS public.clinic_has_feature(uuid, text);
+DROP TABLE IF EXISTS public.clinic_features;  -- leva policy e privilégios
 
 -- 1) Funções consumidoras: texto anterior
 -- 1.1) get_payments_without_nfse — de 20260709_exclude_patient_credit_from_nfse_pending.sql

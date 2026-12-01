@@ -18,6 +18,7 @@ vi.mock('@/components/nfse/municipios', async () => {
 });
 
 vi.mock('@/contexts/ClinicContext', () => ({ useClinic: () => ({ clinicId: 'c1', isAdmin: true }) }));
+vi.mock('@/hooks/useClinicFeature', () => ({ useClinicFeature: () => ({ enabled: true, isLoading: false }) }));
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 vi.mock('@/hooks/useNfseIssuer', () => {
   const m = () => ({ mutateAsync: vi.fn(), isPending: false });

@@ -40,6 +40,10 @@ async function seed(doc: Record<string, unknown> = {}) {
     { id: ISSUER, clinic_id: CLINIC, status: "test_ok", ...base },
     { id: OTHER_ISSUER, clinic_id: OTHER_CLINIC, status: "test_ok", ...base },
   ];
+  db.tables.clinic_features = [
+    { clinic_id: CLINIC, feature: "nfse" },
+    { clinic_id: OTHER_CLINIC, feature: "nfse" },
+  ];
   const k = await encryptCredential(keyPem, ISSUER, "key", KEY);
   const c = await encryptCredential(certPem, ISSUER, "chain", KEY);
   db.tables.nfse_issuer_credentials = [{
@@ -206,4 +210,31 @@ Deno.test("401 sem token, 405 GET, 400 corpo ruim", async () => {
   assertEquals((await run(db, req({ method: "GET" }))).status, 405);
   assertEquals((await run(db, req({ token: "tok-admin", raw: "x" }))).status, 400);
   assertEquals((await run(db, req({ token: "tok-admin", body: { justificativa: JUST } }))).status, 400);
+});
+
+// Registra as tabelas acessadas (para provar que nada além do necessário foi lido/escrito).
+function trackTables(db: { from: (t: string) => unknown }): string[] {
+  const seen: string[] = [];
+  const orig = db.from.bind(db);
+  db.from = (t: string) => {
+    seen.push(t);
+    return orig(t);
+  };
+  return seen;
+}
+
+Deno.test("clínica sem o recurso NFS-e: mesmo 403 de nota alheia, nota intacta, credencial nunca lida", async () => {
+  const db = await seed();
+  const alheia = await run(db, req({ token: "tok-admin", body: { document_id: OTHER_DOC, justificativa: JUST } }));
+  db.tables.clinic_features = [{ clinic_id: OTHER_CLINIC, feature: "nfse" }];
+  const tables = trackTables(db);
+  const r = await run(db, req({ token: "tok-admin" }));
+  assertEquals(r.status, 403);
+  assertEquals(r.text, alheia.text);
+  assertEquals(r.seen.calls, 0);
+  assertEquals(doc(db).status, "issued");
+  assertEquals(doc(db).canceled_at, undefined);
+  assertEquals(db.updates.length, 0);
+  assertEquals(db.tables.audit_logs.length, 0);
+  assert(!tables.includes("nfse_issuer_credentials"));
 });

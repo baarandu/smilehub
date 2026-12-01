@@ -141,6 +141,10 @@ function seed(status = "draft") {
       status: "draft",
     },
   ];
+  db.tables.clinic_features = [
+    { clinic_id: CLINIC, feature: "nfse" },
+    { clinic_id: OTHER_CLINIC, feature: "nfse" },
+  ];
   db.tables.nfse_issuer_credentials = [];
   db.tables.nfse_cert_attempts = [];
   db.tables.audit_logs = [];
@@ -394,4 +398,34 @@ Deno.test("respostas e logs nunca contêm PEM nem a senha", async () => {
   const auditDump = JSON.stringify(db.tables.audit_logs);
   assert(!auditDump.includes("BEGIN"));
   assert(!auditDump.includes(validCert.password));
+});
+
+// Registra as tabelas acessadas (para provar que nada além do necessário foi lido/escrito).
+function trackTables(db: { from: (t: string) => unknown }): string[] {
+  const seen: string[] = [];
+  const orig = db.from.bind(db);
+  db.from = (t: string) => {
+    seen.push(t);
+    return orig(t);
+  };
+  return seen;
+}
+
+Deno.test("clínica sem o recurso NFS-e: admin recebe o mesmo 403 de emissor alheio; nada lido de tentativas nem gravado", async () => {
+  const db = seed();
+  const alheio = await run(db, req({ token: "tok-admin", issuer: OTHER_ISSUER, file: validCert.pfx, password: validCert.password }));
+  db.tables.clinic_features = [
+    { clinic_id: CLINIC, feature: "outro" },
+    { clinic_id: OTHER_CLINIC, feature: "nfse" },
+  ];
+  const tables = trackTables(db);
+  const r = await run(db, req({ token: "tok-admin", issuer: ISSUER, file: validCert.pfx, password: validCert.password }));
+  assertEquals(r.status, 403);
+  assertEquals(r.text, alheio.text);
+  assertEquals(db.tables.nfse_issuer_credentials.length, 0);
+  assertEquals(db.tables.nfse_cert_attempts.length, 0);
+  assertEquals(db.tables.audit_logs.length, 0);
+  assertEquals(db.tables.nfse_issuers.find((i) => i.id === ISSUER)!.cert_uploaded_at, undefined);
+  assert(!tables.includes("nfse_cert_attempts"));
+  assert(!tables.includes("nfse_issuer_credentials"));
 });
