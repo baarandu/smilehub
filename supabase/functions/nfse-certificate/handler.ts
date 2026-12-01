@@ -1,7 +1,14 @@
 // Upload do certificado A1 do emissor NFS-e: valida o .pfx, cifra chave e cadeia e grava.
 // Toda a lógica fica aqui com dependências injetáveis; index.ts só liga serve + CORS.
 // Nunca devolve nem loga PEM, senha ou mensagem de exceção.
-import { assertCertUsable, CertError, certMatchesIssuer, isPkcs12Der, parsePfx } from "../_shared/nfse/pfx.ts";
+import {
+  assertCertUsable,
+  CertError,
+  certMatchesIssuer,
+  isPkcs12Der,
+  parsePfx,
+  PfxKeyMismatchError,
+} from "../_shared/nfse/pfx.ts";
 import type { CertBundle } from "../_shared/nfse/pfx.ts";
 import { encryptCredential } from "../_shared/nfse/crypto.ts";
 import { IssuerAccessError, loadIssuerForAdmin } from "../_shared/nfse/issuerContext.ts";
@@ -100,7 +107,9 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
     let cert: CertBundle;
     try {
       cert = parsePfx(bytes, password);
-    } catch {
+    } catch (e) {
+      // Senha certa mas nenhum certificado do pfx corresponde à chave: arquivo inválido, não conta tentativa.
+      if (e instanceof PfxKeyMismatchError) return badFile();
       const { error: attemptError } = await supabase
         .from("nfse_cert_attempts")
         .insert({ issuer_id: issuer.id, attempted_at: deps.now().toISOString() });

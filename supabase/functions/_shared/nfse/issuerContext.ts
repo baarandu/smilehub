@@ -1,6 +1,7 @@
 // Carrega o emissor, confere papel owner/admin na clínica DO EMISSOR e decifra a credencial.
 // Compartilhado por nfse-verify e pelas funções de emissão. Nunca inclui PEM/exceção em erros.
 import { decryptCredential } from "./crypto.ts";
+import { firstCertPem } from "./pem.ts";
 
 export class IssuerAccessError extends Error {
   constructor() {
@@ -24,6 +25,7 @@ export type IssuerRow = {
   document_type: string;
   person_kind: "pj" | "pfae" | "pf";
   holder_cpf: string | null;
+  cert_valid_until?: string | null;
   // deno-lint-ignore no-explicit-any
   [k: string]: any;
 };
@@ -71,13 +73,22 @@ export async function loadIssuerForAdmin(
   return issuer as IssuerRow;
 }
 
+export type IssuerContext = {
+  issuer: IssuerRow;
+  keyPem: string;
+  /** titular + cadeia: só para o cliente mTLS */
+  chainPem: string;
+  /** só o titular (1º bloco): para a assinatura XML */
+  leafPem: string;
+};
+
 export async function loadIssuerContext(
   // deno-lint-ignore no-explicit-any
   supabase: any,
   issuerId: string,
   userId: string,
   keyB64: string,
-): Promise<{ issuer: IssuerRow; certPem: string; keyPem: string }> {
+): Promise<IssuerContext> {
   const issuer = await loadIssuerForAdmin(supabase, issuerId, userId);
   const { data: cred, error: credError } = await supabase
     .from("nfse_issuer_credentials")
@@ -88,6 +99,6 @@ export async function loadIssuerContext(
   if (!cred) throw new NoCertificateError();
 
   const keyPem = await decryptCredential(cred.key_ciphertext, cred.key_iv, issuer.id, "key", keyB64);
-  const certPem = await decryptCredential(cred.cert_chain_ciphertext, cred.chain_iv, issuer.id, "chain", keyB64);
-  return { issuer, certPem, keyPem };
+  const chainPem = await decryptCredential(cred.cert_chain_ciphertext, cred.chain_iv, issuer.id, "chain", keyB64);
+  return { issuer, keyPem, chainPem, leafPem: firstCertPem(chainPem) };
 }

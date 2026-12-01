@@ -429,3 +429,13 @@ Deno.test("clínica sem o recurso NFS-e: admin recebe o mesmo 403 de emissor alh
   assert(!tables.includes("nfse_cert_attempts"));
   assert(!tables.includes("nfse_issuer_credentials"));
 });
+
+Deno.test("pfx cuja chave não corresponde a nenhum certificado: 400 bad_file, sem tentativa de senha, nada gravado", async () => {
+  const db = seed();
+  const alien = await makeTestCert({ cn: "CLINICA TESTE LTDA", cnpj: CNPJ, foreignKey: true });
+  const r = await run(db, req({ token: "tok-admin", issuer: ISSUER, file: alien.pfx, password: alien.password }));
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "bad_file" });
+  assertEquals(db.tables.nfse_cert_attempts.length, 0);
+  assertEquals(db.tables.nfse_issuer_credentials.length, 0);
+});

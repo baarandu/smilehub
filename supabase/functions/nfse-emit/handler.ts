@@ -3,7 +3,8 @@
 // Nunca devolve nem loga XML, PEM, corpo de resposta ou mensagem de exceção.
 import { createLogger } from "../_shared/logger.ts";
 import { friendlyMessage } from "../_shared/nfse/errors.ts";
-import type { NfseClient } from "../_shared/nfse/client.ts";
+import type { ApiResult, NfseClient } from "../_shared/nfse/client.ts";
+import { auditMeta, certExpired } from "../_shared/nfse/guards.ts";
 import { buildDpsXml, type DpsInput, DpsInputError } from "../_shared/nfse/dps.ts";
 import { signXml } from "../_shared/nfse/sign.ts";
 import { packXml, unpackXml } from "../_shared/nfse/pack.ts";
@@ -145,9 +146,11 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       if (e instanceof NoCertificateError) return json(400, { code: "no_certificate" });
       throw new Error("context_failed");
     }
-    const { issuer, certPem, keyPem } = ctx;
+    const { issuer, chainPem, leafPem, keyPem } = ctx;
     if (!EMIT_ALLOWED.includes(issuer.status)) return json(400, { code: "not_verified" });
     if (!issuer.city_ibge_code) return json(400, { code: "city_missing" });
+    // Certificado vencido: recusa antes de reservar número (nada é gravado).
+    if (certExpired(issuer, clock())) return json(400, { code: "expired" });
 
     const series = String(issuer.dps_series ?? "1");
     const { data: reserved, error: reserveError } = await supabase.rpc("nfse_reserve_dps", {
@@ -165,14 +168,14 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
     const dpsIdStr: string = row.dps_id;
     const dpsNumber = Number(row.dps_number);
 
-    const audit = (outcome: string) =>
+    const audit = (outcome: string, r?: ApiResult<unknown>) =>
       log.audit(supabase, {
         action: "NFSE_TEST_EMIT",
         table_name: "nfse_documents",
         record_id: documentId,
         user_id: user.id,
         clinic_id: issuer.clinic_id,
-        details: { issuer_id: issuer.id, document_id: documentId, outcome },
+        details: { issuer_id: issuer.id, document_id: documentId, outcome, ...(r ? auditMeta(r) : {}) },
       });
 
     const updateDoc = async (patch: Record<string, unknown>) => {
@@ -219,7 +222,8 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       throw new Error("build_failed");
     }
     try {
-      packed = await packXml(signXml(dpsXml, "infDPS", keyPem, certPem));
+      // Assinatura só com o certificado do titular; a cadeia vai apenas no mTLS.
+      packed = await packXml(signXml(dpsXml, "infDPS", keyPem, leafPem));
     } catch {
       await markRejected("INTERNAL_ERROR", "Falha interna antes do envio.");
       throw new Error("sign_failed");
@@ -235,11 +239,20 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
         return false;
       }
     };
-    const base = `nfse/${issuer.clinic_id}/test`;
+    // 1º segmento = clínica (política de storage por clínica), mesmo prefixo das notas manuais.
+    const base = `${issuer.clinic_id}/nfse-emitidas/test`;
 
-    const client = deps.makeClient({ env: "test", certPem, keyPem });
+    const client = deps.makeClient({ env: "test", certPem: chainPem, keyPem });
     const r = await client.postDps(packed);
     const attemptAt = clock().toISOString();
+
+    if (!r.ok && r.kind === "client_config") {
+      // Falha LOCAL ao montar o mTLS: com certeza nada foi enviado → a reserva fecha como rejeitada.
+      await markRejected("CLIENT_CONFIG", "Falha de configuração do certificado no servidor.");
+      audit("client_config", r);
+      log.error("falha na emissão de teste", { stage: "client_config", document_id: documentId });
+      return json(500, { code: "client_config", document_id: documentId });
+    }
 
     if (r.ok) {
       const accessKey = typeof r.data?.chaveAcesso === "string" && r.data.chaveAcesso ? r.data.chaveAcesso : null;
@@ -268,7 +281,7 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
         };
         if (xmlUrl) pending.xml_url = xmlUrl;
         if (!(await updateDoc(pending))) throw new Error("pending_update_failed");
-        audit("ok_without_key_pending_check");
+        audit("ok_without_key_pending_check", r);
         return json(202, { document_id: documentId, status: "pending_check" });
       }
       const issued: Record<string, unknown> = {
@@ -295,7 +308,7 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
           .eq("status", "verified");
         if (error) log.warn("falha ao marcar emissor test_ok", { issuer_id: issuer.id });
       }
-      audit("issued");
+      audit("issued", r);
       return json(200, { document_id: documentId, status: "issued", access_key: accessKey });
     }
 
@@ -308,13 +321,13 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       if (!(await updateDoc({ status: "rejected", rejection_code: first.code, rejection_message: first.message, last_attempt_at: attemptAt }))) {
         throw new Error("rejected_update_failed");
       }
-      audit("rejected");
+      audit("rejected", r);
       return json(200, { document_id: documentId, status: "rejected", codes: codes.length ? codes : [first] });
     }
 
     if (r.kind === "auth") {
       await updateDoc({ status: "rejected", rejection_code: "CERT_REJECTED", rejection_message: friendlyMessage("E1200"), last_attempt_at: attemptAt });
-      audit("certificate_rejected");
+      audit("certificate_rejected", r);
       return json(400, { code: "certificate_rejected", document_id: documentId, message: friendlyMessage("E1200") });
     }
 
@@ -324,12 +337,12 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       throw new Error("pending_update_failed");
     }
     if (r.kind === "unavailable") {
-      audit("unavailable_pending_check");
+      audit("unavailable_pending_check", r);
       const out: Record<string, unknown> = { code: "government_unavailable", document_id: documentId, status: "pending_check" };
       if (r.retryAfterSeconds !== undefined) out.retryAfterSeconds = r.retryAfterSeconds;
       return json(503, out);
     }
-    audit("pending_check");
+    audit("pending_check", r);
     return json(202, { document_id: documentId, status: "pending_check" });
   } catch (e) {
     const stage = e instanceof Error && /^[a-z_]+$/.test(e.message) ? e.message : "unexpected";

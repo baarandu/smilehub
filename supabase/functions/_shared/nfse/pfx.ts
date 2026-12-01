@@ -25,6 +25,14 @@ export class CertError extends Error {
   }
 }
 
+/** O pfx não tem certificado correspondente à chave privada: arquivo inválido (não é senha errada). */
+export class PfxKeyMismatchError extends Error {
+  constructor() {
+    super("pfx_key_mismatch");
+    this.name = "PfxKeyMismatchError";
+  }
+}
+
 const OID_SAN = "2.5.29.17";
 const OID_OTHER_CNPJ = "2.16.76.1.3.3";
 const OID_OTHER_CPF = "2.16.76.1.3.1";
@@ -87,7 +95,9 @@ export function parsePfx(pfx: Uint8Array, password: string): CertBundle {
   // Certificado do titular = o que corresponde à chave privada
   const priv = keyBag.key as forge.pki.rsa.PrivateKey;
   const pubPem = forge.pki.publicKeyToPem(forge.pki.setRsaPublicKey(priv.n, priv.e));
-  const leaf = certs.find((c) => forge.pki.publicKeyToPem(c.publicKey) === pubPem) ?? certs[0];
+  // Sem correspondência: recusar (nunca usar outro certificado do pfx como se fosse do titular).
+  const leaf = certs.find((c) => forge.pki.publicKeyToPem(c.publicKey) === pubPem);
+  if (!leaf) throw new PfxKeyMismatchError();
 
   const other = readOtherNames(leaf);
   let cnpj: string | null = null;

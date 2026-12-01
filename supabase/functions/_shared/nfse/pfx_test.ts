@@ -98,3 +98,19 @@ Deno.test("isPkcs12Der distingue arquivo malformado de pfx com senha errada", as
   // DER válido mas não SEQUENCE (INTEGER 5)
   assertEquals(isPkcs12Der(Uint8Array.of(0x02, 0x01, 0x05)), false);
 });
+
+Deno.test("parsePfx: nenhum certificado corresponde à chave → PfxKeyMismatchError (sem cair no 1º cert)", async () => {
+  const { PfxKeyMismatchError } = await import("./pfx.ts");
+  const fx = await makeTestCert({ cn: "ALHEIO", cnpj: "12345678000195", foreignKey: true });
+  const e = assertThrows(() => parsePfx(fx.pfx, fx.password));
+  assert(e instanceof PfxKeyMismatchError);
+});
+
+Deno.test("parsePfx com cadeia: certPem é só o titular, a AC vai em chainPem", async () => {
+  const fx = await makeTestCert({ cn: "CLINICA", cnpj: "12345678000195", withCa: true });
+  const r = parsePfx(fx.pfx, fx.password);
+  assertEquals(r.cnpj, "12345678000195");
+  assertEquals(r.certPem.match(/BEGIN CERTIFICATE/g)?.length, 1);
+  assertEquals(r.chainPem.length, 1);
+  assert(r.chainPem[0] !== r.certPem);
+});

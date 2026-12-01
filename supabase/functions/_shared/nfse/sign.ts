@@ -1,5 +1,7 @@
 // Assinatura XMLDSig enveloped (referência ao Id de infDPS ou infPedReg).
+// KeyInfo leva só o certificado do titular: se vier uma cadeia, usa o primeiro bloco.
 import { SignedXml } from "xml-crypto";
+import { firstCertPem } from "./pem.ts";
 
 export function signXml(
   xml: string,
@@ -10,7 +12,7 @@ export function signXml(
   const xpath = `//*[local-name(.)='${refLocalName}']`;
   const sig = new SignedXml({
     privateKey: keyPem,
-    publicCert: certPem,
+    publicCert: firstCertPem(certPem),
     signatureAlgorithm: "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
     canonicalizationAlgorithm: "http://www.w3.org/TR/2001/REC-xml-c14n-20010315",
   });

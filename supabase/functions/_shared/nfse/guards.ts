@@ -1,0 +1,14 @@
+// Regras comuns às funções que falam com o governo (verify/emit/cancel).
+import type { ApiResult } from "./client.ts";
+
+/** Certificado vencido segundo os metadados gravados no upload (cert_valid_until). Sem data: não bloqueia. */
+export function certExpired(issuer: { cert_valid_until?: string | null }, now: Date): boolean {
+  if (!issuer.cert_valid_until) return false;
+  const until = new Date(issuer.cert_valid_until);
+  return !Number.isNaN(until.getTime()) && until.getTime() < now.getTime();
+}
+
+/** Diagnóstico seguro para audit_logs: status HTTP e só os NOMES das chaves de topo da resposta. */
+export function auditMeta(r: ApiResult<unknown>): { http_status: number; response_keys: string[] } {
+  return { http_status: r.meta?.httpStatus ?? r.status, response_keys: r.meta?.responseKeys ?? [] };
+}

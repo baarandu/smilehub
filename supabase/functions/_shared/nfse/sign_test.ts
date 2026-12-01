@@ -64,3 +64,13 @@ Deno.test("signXml generaliza para o evento: assina infPedReg", async () => {
   assert(r.ok, r.stderr);
   assertEquals(s.includes("<Signature"), true);
 });
+
+Deno.test("cadeia (titular + AC) no publicCert: KeyInfo leva SÓ o titular (um único X509Certificate)", async () => {
+  const fc = await makeTestCert({ cn: "CLINICA TESTE", cnpj: "12345678000195", withCa: true });
+  const p = parsePfx(fc.pfx, fc.password);
+  const chain = [p.certPem, ...p.chainPem].join("\n");
+  const s = signXml(buildDpsXml(SAMPLE), "infDPS", p.keyPem, chain);
+  assertEquals(s.match(/<X509Certificate>/g)?.length, 1);
+  const r = await verifyXmlsec(s, fc.certPemPath);
+  assert(r.ok, r.stderr);
+});

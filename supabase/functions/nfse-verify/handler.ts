@@ -4,6 +4,7 @@
 import { createLogger } from "../_shared/logger.ts";
 import { friendlyMessage } from "../_shared/nfse/errors.ts";
 import type { NfseClient } from "../_shared/nfse/client.ts";
+import { auditMeta, certExpired } from "../_shared/nfse/guards.ts";
 import { IssuerAccessError, loadIssuerContext, NoCertificateError } from "../_shared/nfse/issuerContext.ts";
 
 export type Deps = {
@@ -11,6 +12,7 @@ export type Deps = {
   supabase: any; // client service role
   keyB64: string;
   makeClient: (o: { env: "test"; certPem: string; keyPem: string }) => NfseClient;
+  now?: () => Date;
 };
 
 const FN = "nfse-verify";
@@ -69,8 +71,13 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       if (e instanceof NoCertificateError) return json(400, { code: "no_certificate" });
       throw new Error("context_failed");
     }
-    const { issuer, certPem, keyPem } = ctx;
+    const { issuer, chainPem, keyPem } = ctx;
     if (!issuer.city_ibge_code) return json(400, { code: "city_missing" });
+    // Certificado vencido: nem tenta o governo.
+    if (certExpired(issuer, deps.now?.() ?? new Date())) return json(400, { code: "expired" });
+
+    const client = deps.makeClient({ env: "test", certPem: chainPem, keyPem });
+    const r = await client.getConvenio(issuer.city_ibge_code);
 
     const audit = (outcome: string) =>
       log.audit(supabase, {
@@ -79,11 +86,15 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
         record_id: issuer.id,
         user_id: user.id,
         clinic_id: issuer.clinic_id,
-        details: { issuer_id: issuer.id, outcome },
+        details: { issuer_id: issuer.id, outcome, ...auditMeta(r) },
       });
 
-    const client = deps.makeClient({ env: "test", certPem, keyPem });
-    const r = await client.getConvenio(issuer.city_ibge_code);
+    if (!r.ok && r.kind === "client_config") {
+      // Falha local ao montar o mTLS: nada foi enviado; não é indisponibilidade do governo.
+      audit("client_config");
+      log.error("falha na verificação do emissor", { stage: "client_config" });
+      return json(500, { code: "client_config" });
+    }
 
     if (r.ok) {
       if (bodyIndicatesNotConveniada(r.data)) {

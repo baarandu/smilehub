@@ -384,3 +384,73 @@ Deno.test("loadIssuerForAdmin: sem flag nfse ou erro ao ler a flag → IssuerAcc
     assert(err instanceof IssuerAccessError);
   }
 });
+
+const CA = "-----BEGIN CERTIFICATE-----\nCASECRET\n-----END CERTIFICATE-----";
+async function withChain(db: FakeSupabase) {
+  const c = await encryptCredential(`${CERT}\n${CA}`, ISSUER, "chain", KEY);
+  Object.assign(db.tables.nfse_issuer_credentials[0], { cert_chain_ciphertext: c.ciphertext, chain_iv: c.iv });
+}
+
+Deno.test("cadeia gravada: o cliente mTLS recebe titular + cadeia completa", async () => {
+  const db = await seed();
+  await withChain(db);
+  const r = await run(db, req({ token: "tok-admin" }));
+  assertEquals(r.status, 200);
+  assertEquals(r.seen.certPem, `${CERT}\n${CA}`);
+});
+
+Deno.test("loadIssuerContext: leafPem = só o titular; chainPem = titular + cadeia", async () => {
+  const { loadIssuerContext } = await import("../_shared/nfse/issuerContext.ts");
+  const db = await seed();
+  await withChain(db);
+  const ctx = await loadIssuerContext(db, ISSUER, ADMIN, KEY);
+  assertEquals(ctx.leafPem, CERT);
+  assertEquals(ctx.chainPem, `${CERT}\n${CA}`);
+  assertEquals(ctx.keyPem, PRIV);
+});
+
+Deno.test("client_config (falha local do mTLS): 500 client_config, log com stage, status intacto", async () => {
+  const db = await seed();
+  const r = await run(db, req({ token: "tok-admin" }), {
+    ok: false, status: 0, kind: "client_config", codes: [{ code: "CLIENT_CONFIG", message: "" }],
+    meta: { httpStatus: 0, responseKeys: [] },
+  });
+  assertEquals(r.status, 500);
+  assertEquals(r.body, { code: "client_config" });
+  assert(r.out.includes("client_config"));
+  assertEquals(issuerStatus(db), "draft");
+});
+
+Deno.test("auditoria: http_status e só os NOMES das chaves da resposta, nunca valores", async () => {
+  const db = await seed();
+  const r = await run(db, req({ token: "tok-admin" }), {
+    ok: true, status: 200, data: { codigoMunicipio: "VALOR-SECRETO-1", aderido: "VALOR-SECRETO-2" },
+    meta: { httpStatus: 200, responseKeys: ["codigoMunicipio", "aderido"] },
+  });
+  assertEquals(r.status, 200);
+  const a = db.tables.audit_logs.find((x) => x.action === "NFSE_VERIFY")!;
+  const details = a.new_data as Record<string, unknown>;
+  assertEquals(details.http_status, 200);
+  assertEquals(details.response_keys, ["codigoMunicipio", "aderido"]);
+  assert(!JSON.stringify(a).includes("VALOR-SECRETO"));
+  // falha também audita o status
+  const db2 = await seed();
+  await run(db2, req({ token: "tok-admin" }), fail("rejected", 400, { meta: { httpStatus: 400, responseKeys: ["erros"] } }));
+  const b = db2.tables.audit_logs.find((x) => x.action === "NFSE_VERIFY")!.new_data as Record<string, unknown>;
+  assertEquals(b.http_status, 400);
+  assertEquals(b.response_keys, ["erros"]);
+});
+
+Deno.test("certificado vencido (cert_valid_until no passado): 400 expired, governo nunca chamado", async () => {
+  const db = await seed();
+  db.tables.nfse_issuers[0].cert_valid_until = new Date(Date.now() - 60_000).toISOString();
+  const r = await run(db, req({ token: "tok-admin" }));
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "expired" });
+  assertEquals(r.seen.calls, 0);
+  assertEquals(issuerStatus(db), "draft");
+  // ainda válido: segue normal
+  const db2 = await seed();
+  db2.tables.nfse_issuers[0].cert_valid_until = new Date(Date.now() + 86_400_000).toISOString();
+  assertEquals((await run(db2, req({ token: "tok-admin" }))).status, 200);
+});

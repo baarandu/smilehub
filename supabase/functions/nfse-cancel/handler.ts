@@ -3,7 +3,8 @@
 // Nunca devolve nem loga XML, PEM, corpo de resposta ou mensagem de exceção.
 import { createLogger } from "../_shared/logger.ts";
 import { friendlyMessage } from "../_shared/nfse/errors.ts";
-import type { NfseClient } from "../_shared/nfse/client.ts";
+import type { ApiResult, NfseClient } from "../_shared/nfse/client.ts";
+import { auditMeta, certExpired } from "../_shared/nfse/guards.ts";
 import { buildCancelEventXml, EventoInputError, validJustificativa } from "../_shared/nfse/evento.ts";
 import { signXml } from "../_shared/nfse/sign.ts";
 import { packXml } from "../_shared/nfse/pack.ts";
@@ -76,7 +77,7 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       if (e instanceof NoCertificateError) return json(400, { code: "no_certificate" });
       throw new Error("context_failed");
     }
-    const { issuer, certPem, keyPem } = ctx;
+    const { issuer, chainPem, leafPem, keyPem } = ctx;
     if (issuer.clinic_id !== doc.clinic_id) return forbidden();
 
     if (doc.environment !== "test") return json(400, { code: "production_disabled" });
@@ -91,14 +92,17 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       return json(400, { code: "invalid_justificativa" });
     }
 
-    const audit = (outcome: string) =>
+    // Certificado vencido: nem monta o evento nem chama o governo.
+    if (certExpired(issuer, clock())) return json(400, { code: "expired" });
+
+    const audit = (outcome: string, r: ApiResult<unknown>) =>
       log.audit(supabase, {
         action: "NFSE_TEST_CANCEL",
         table_name: "nfse_documents",
         record_id: doc.id,
         user_id: user.id,
         clinic_id: issuer.clinic_id,
-        details: { issuer_id: issuer.id, document_id: doc.id, outcome },
+        details: { issuer_id: issuer.id, document_id: doc.id, outcome, ...auditMeta(r) },
       });
 
     let packed: string;
@@ -112,14 +116,22 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
         justificativa,
         at: clock(),
       });
-      packed = await packXml(signXml(xml, "infPedReg", keyPem, certPem));
+      // Assinatura só com o certificado do titular; a cadeia vai apenas no mTLS.
+      packed = await packXml(signXml(xml, "infPedReg", keyPem, leafPem));
     } catch (e) {
       if (e instanceof EventoInputError) return json(400, { code: "not_cancelable" });
       throw new Error("build_failed");
     }
 
-    const client = deps.makeClient({ env: "test", certPem, keyPem });
+    const client = deps.makeClient({ env: "test", certPem: chainPem, keyPem });
     const r = await client.postEvento(doc.access_key, packed);
+
+    if (!r.ok && r.kind === "client_config") {
+      // Falha LOCAL ao montar o mTLS: nada foi enviado; a nota continua como está.
+      audit("client_config", r);
+      log.error("falha no cancelamento de teste", { stage: "client_config", document_id: doc.id });
+      return json(500, { code: "client_config" });
+    }
 
     if (r.ok) {
       const { error } = await supabase
@@ -130,16 +142,16 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
         log.error("cancelamento registrado no governo mas não no banco", { document_id: doc.id, stage: "cancel_update_failed" });
         throw new Error("cancel_update_failed");
       }
-      audit("canceled");
+      audit("canceled", r);
       return json(200, { document_id: doc.id, status: "canceled" });
     }
 
     if (r.kind === "auth") {
-      audit("certificate_rejected");
+      audit("certificate_rejected", r);
       return json(400, { code: "certificate_rejected", message: friendlyMessage("E1200") });
     }
     if (r.kind === "rejected") {
-      audit("rejected");
+      audit("rejected", r);
       return json(400, {
         code: "cancel_rejected",
         codes: r.codes.map((c) => ({ code: c.code, message: friendlyMessage(c.code) })),
@@ -148,7 +160,7 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
     // unavailable | timeout | network | uncertain: o governo não confirmou. A nota NUNCA vira canceled sem
     // confirmação: continua issued, sem tocar em canceled_at/cancellation_reason. Em timeout/network/uncertain
     // o evento pode ter sido registrado; uma nova tentativa pode voltar rejeitada por evento já existente.
-    audit("unconfirmed");
+    audit("unconfirmed", r);
     const out: Record<string, unknown> = {
       code: "cancel_unconfirmed",
       document_id: doc.id,

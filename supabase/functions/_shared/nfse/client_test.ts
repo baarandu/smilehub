@@ -102,7 +102,7 @@ Deno.test('500 com erros -> rejected; 500 ilegível -> uncertain HTTP_500', asyn
   if (!r2.ok) { assertEquals(r2.kind, 'uncertain'); assertEquals(r2.codes, [{ code: 'HTTP_500', message: '' }]); }
 });
 
-Deno.test('falha ao criar cliente mTLS -> network CLIENT_CONFIG sem vazar erro', async () => {
+Deno.test('falha ao criar cliente mTLS -> client_config CLIENT_CONFIG sem vazar erro (nada enviado)', async () => {
   const c = createNfseClient({
     env: 'test', certPem: 'CERT', keyPem: 'KEY',
     createHttpClientImpl: () => { throw new Error('PEM-SECRET-CONTEXT'); },
@@ -110,11 +110,33 @@ Deno.test('falha ao criar cliente mTLS -> network CLIENT_CONFIG sem vazar erro',
   const r = await c.postDps('GZ');
   assert(!r.ok);
   if (!r.ok) {
-    assertEquals(r.kind, 'network');
+    assertEquals(r.kind, 'client_config');
     assertEquals(r.status, 0);
     assertEquals(r.codes, [{ code: 'CLIENT_CONFIG', message: '' }]);
+    assertEquals(r.meta, { httpStatus: 0, responseKeys: [] });
   }
   assert(!JSON.stringify(r).includes('PEM-SECRET'));
+});
+
+Deno.test('meta: http status e só os NOMES das chaves de topo da resposta (nunca valores)', async () => {
+  const a = fake(() => json({ chaveAcesso: 'VALOR-SECRETO', nfseXmlGZipB64: 'GZ-SECRETO', dataHoraProcessamento: 'x' }, 201));
+  const r = await mk(a.fetchImpl).postDps('GZ');
+  assertEquals(r.meta, { httpStatus: 201, responseKeys: ['chaveAcesso', 'nfseXmlGZipB64', 'dataHoraProcessamento'] });
+  assert(!JSON.stringify(r.meta).includes('SECRETO'));
+  const b = fake(() => json({ erros: [{ Codigo: 'E1', Descricao: 'd' }] }, 400));
+  const r2 = await mk(b.fetchImpl).postDps('GZ');
+  assertEquals(r2.meta, { httpStatus: 400, responseKeys: ['erros'] });
+  const c = fake(() => new Response('<html>', { status: 502 }));
+  assertEquals((await mk(c.fetchImpl).postDps('GZ')).meta, { httpStatus: 502, responseKeys: [] });
+  const d = fake(() => json([{ a: 1 }]));
+  assertEquals((await mk(d.fetchImpl).getConvenio('1')).meta, { httpStatus: 200, responseKeys: [] });
+  // nome de chave estranho (não parece identificador) é descartado
+  const e = fake(() => json({ ok: 1, 'valor com espaço e 123.456.789-09': 2 }));
+  assertEquals((await mk(e.fetchImpl).getConvenio('1')).meta, { httpStatus: 200, responseKeys: ['ok'] });
+  const f = fake(() => new Response(null, { status: 404 }));
+  assertEquals((await mk(f.fetchImpl).headDps('D')).meta, { httpStatus: 404, responseKeys: [] });
+  const g = (() => Promise.reject(new TypeError('x'))) as typeof fetch;
+  assertEquals((await mk(g).postDps('GZ')).meta, { httpStatus: 0, responseKeys: [] });
 });
 
 Deno.test('AbortError / TimeoutError -> timeout', async () => {

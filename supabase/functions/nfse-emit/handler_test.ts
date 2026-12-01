@@ -83,11 +83,12 @@ function req(opts: { token?: string; body?: unknown; raw?: string; method?: stri
   });
 }
 
-type Seen = { calls: number; env?: string; gz?: string };
+type Seen = { calls: number; env?: string; gz?: string; certPem?: string };
 async function run(db: FakeSupabase, r: Request, result: ApiResult<{ chaveAcesso?: string; nfseXmlGZipB64?: string }>) {
   const seen: Seen = { calls: 0 };
   const makeClient = (o: { env: "test"; certPem: string; keyPem: string }) => {
     seen.env = o.env;
+    seen.certPem = o.certPem;
     return {
       postDps: (gz: string) => {
         seen.calls++;
@@ -136,7 +137,7 @@ Deno.test("emissão feliz: issued com chave, número do governo, XML no bucket, 
   assertEquals(doc.issued_externally, false);
   assertEquals(doc.environment, "test");
   assertEquals(doc.last_attempt_at, NOW.toISOString());
-  const path = `nfse/${CLINIC}/test/${doc.dps_id}.xml`;
+  const path = `${CLINIC}/nfse-emitidas/test/${doc.dps_id}.xml`;
   assertEquals(doc.xml_url, path);
   assertEquals(db.objects.get(`nfse-documents/${path}`)?.body, NFSE_XML);
   assertEquals(issuer(db).status, "test_ok");
@@ -202,7 +203,7 @@ Deno.test("2xx sem chaveAcesso: pending_check (nunca issued sem chave), 202, XML
     assertEquals(doc.invoice_number, doc.dps_id);
     assertEquals(db.rpcCalls.filter((c) => c.fn === "nfse_reserve_dps").length, 1);
     assertEquals(issuer(db).status, "verified");
-    const path = `nfse/${CLINIC}/test/${doc.dps_id}.xml`;
+    const path = `${CLINIC}/nfse-emitidas/test/${doc.dps_id}.xml`;
     if ("nfseXmlGZipB64" in data) {
       assertEquals(db.objects.get(`nfse-documents/${path}`)?.body, NFSE_XML);
       assertEquals(doc.xml_url, path);
@@ -223,7 +224,7 @@ Deno.test("rejeição: rejected com código, DPS não assinada no bucket, emisso
   assertEquals(doc.status, "rejected");
   assertEquals(doc.rejection_code, "E0129");
   assertStringIncludes(String(doc.rejection_message), "DPS");
-  const stored = db.objects.get(`nfse-documents/nfse/${CLINIC}/test/rejected/${doc.dps_id}.xml`)!.body;
+  const stored = db.objects.get(`nfse-documents/${CLINIC}/nfse-emitidas/test/rejected/${doc.dps_id}.xml`)!.body;
   assertStringIncludes(stored, "<infDPS");
   assertFalse(stored.includes("Signature"));
   assertEquals(issuer(db).status, "verified");
@@ -378,4 +379,72 @@ Deno.test("clínica sem o recurso NFS-e: mesmo 403 de emissor alheio, nada reser
   assertEquals(db.updates.length, 0);
   assertEquals(db.objects.size, 0);
   assert(!tables.includes("nfse_issuer_credentials"));
+});
+
+Deno.test("cadeia no certificado: DPS assinada com UM X509Certificate (titular) e mTLS com a cadeia completa", async () => {
+  const fc = await makeTestCert({ cn: "CLINICA TESTE", cnpj: "12345678000195", withCa: true });
+  const p = parsePfx(fc.pfx, fc.password);
+  const chain = [p.certPem, ...p.chainPem].join("\n");
+  const db = await seed();
+  const k = await encryptCredential(p.keyPem, ISSUER, "key", KEY);
+  const c = await encryptCredential(chain, ISSUER, "chain", KEY);
+  Object.assign(db.tables.nfse_issuer_credentials[0], {
+    key_ciphertext: k.ciphertext, key_iv: k.iv, cert_chain_ciphertext: c.ciphertext, chain_iv: c.iv,
+  });
+  const r = await run(db, req({ token: "tok-admin" }), await ok());
+  assertEquals(r.status, 200);
+  assertEquals(r.seen.certPem, chain);
+  const xml = await unpackXml(r.seen.gz!);
+  assertEquals(xml.match(/<X509Certificate>/g)?.length, 1);
+  const s = await verifyXmlsec(xml, fc.certPemPath);
+  assert(s.ok, s.stderr);
+});
+
+Deno.test("client_config (falha local do mTLS): reserva fecha rejected CLIENT_CONFIG, 500 client_config, nunca pending_check", async () => {
+  const db = await seed();
+  const r = await run(db, req({ token: "tok-admin" }), {
+    ok: false, status: 0, kind: "client_config", codes: [{ code: "CLIENT_CONFIG", message: "" }],
+    meta: { httpStatus: 0, responseKeys: [] },
+  });
+  assertEquals(r.status, 500);
+  const doc = onlyDoc(db);
+  assertEquals(r.body, { code: "client_config", document_id: doc.id });
+  assertEquals(doc.status, "rejected");
+  assertEquals(doc.rejection_code, "CLIENT_CONFIG");
+  assertFalse(db.updates.some((u) => u.table === "nfse_documents" && u.patch.status === "pending_check"));
+  assertEquals(db.rpcCalls.filter((c) => c.fn === "nfse_reserve_dps").length, 1);
+  assert(r.out.includes("client_config"));
+  assertEquals(issuer(db).status, "verified");
+});
+
+Deno.test("auditoria: http_status e nomes das chaves da resposta, nunca valores (chave/XML)", async () => {
+  const db = await seed();
+  const res = await ok();
+  if (res.ok) res.meta = { httpStatus: 201, responseKeys: ["chaveAcesso", "nfseXmlGZipB64"] };
+  const r = await run(db, req({ token: "tok-admin" }), res);
+  assertEquals(r.status, 200);
+  const a = db.tables.audit_logs.find((x) => x.action === "NFSE_TEST_EMIT")!;
+  const d = a.new_data as Record<string, unknown>;
+  assertEquals(d.http_status, 201);
+  assertEquals(d.response_keys, ["chaveAcesso", "nfseXmlGZipB64"]);
+  assertFalse(JSON.stringify(a).includes(CHAVE));
+  assertFalse(JSON.stringify(a).includes("H4sI")); // gzip base64
+  // sem meta (fake antigo): cai no status
+  const db2 = await seed();
+  await run(db2, req({ token: "tok-admin" }), fail("rejected", 400, { codes: [{ code: "E0129", message: "x" }] }));
+  const d2 = db2.tables.audit_logs.find((x) => x.action === "NFSE_TEST_EMIT")!.new_data as Record<string, unknown>;
+  assertEquals(d2.http_status, 400);
+  assertEquals(d2.response_keys, []);
+});
+
+Deno.test("certificado vencido: 400 expired ANTES de reservar número; governo nunca chamado", async () => {
+  const db = await seed("verified", { cert_valid_until: new Date(NOW.getTime() - 60_000).toISOString() });
+  const r = await run(db, req({ token: "tok-admin" }), await ok());
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "expired" });
+  assertEquals(db.rpcCalls.length, 0);
+  assertEquals(db.tables.nfse_documents.length, 0);
+  assertEquals(r.seen.calls, 0);
+  const ok2 = await seed("verified", { cert_valid_until: new Date(NOW.getTime() + 86_400_000).toISOString() });
+  assertEquals((await run(ok2, req({ token: "tok-admin" }), await ok())).status, 200);
 });

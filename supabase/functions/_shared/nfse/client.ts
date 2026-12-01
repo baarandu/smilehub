@@ -21,7 +21,14 @@ export function baseUrl(env: NfseEnv): string {
 }
 
 /**
+ * meta: diagnóstico seguro para auditoria (Task 10 confirma os nomes reais dos campos): status HTTP
+ * (0 = não houve resposta) e só os NOMES das chaves de topo do JSON devolvido — nunca valores.
+ */
+export type ApiMeta = { httpStatus: number; responseKeys: string[] };
+
+/**
  * Failure kinds:
+ * - client_config: falha LOCAL ao montar o cliente mTLS; nada foi enviado (status 0, código CLIENT_CONFIG).
  * - timeout, network, uncertain: the request MAY have arrived; reconcile via
  *   HEAD/GET /dps before any retry. status is 0 for timeout/network.
  * - unavailable (HTTP 503/429): not processed; retry later honoring retryAfterSeconds.
@@ -29,13 +36,14 @@ export function baseUrl(env: NfseEnv): string {
  * - rejected: definitive answer from the server.
  */
 export type ApiResult<T> =
-  | { ok: true; status: number; data: T }
+  | { ok: true; status: number; data: T; meta?: ApiMeta }
   | {
     ok: false;
     status: number;
-    kind: 'rejected' | 'timeout' | 'network' | 'auth' | 'unavailable' | 'uncertain';
+    kind: 'rejected' | 'timeout' | 'network' | 'auth' | 'unavailable' | 'uncertain' | 'client_config';
     codes: ErrorCode[];
     retryAfterSeconds?: number;
+    meta?: ApiMeta;
   };
 
 export type NfseClient = {
@@ -75,6 +83,15 @@ function retryAfter(h: string | null): number | undefined {
   return Math.max(0, Math.round((ms - Date.now()) / 1000));
 }
 
+const KEY_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
+const MAX_KEYS = 50;
+
+// Nomes das chaves de topo de um objeto JSON (nunca valores). Nome que não parece identificador é descartado.
+function topLevelKeys(parsed: unknown): string[] {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+  return Object.keys(parsed).filter((k) => KEY_NAME.test(k)).slice(0, MAX_KEYS);
+}
+
 export function createNfseClient(opts: NfseClientOpts): NfseClient {
   const timeoutMs = opts.timeoutMs ?? 30000;
   const base = baseUrl(opts.env);
@@ -103,30 +120,37 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
       if (method !== 'HEAD') text = await res.text();
     } catch (e) {
       if (!opts.fetchImpl && !mtls) {
-        // Falha ao criar o cliente mTLS: nunca propagar a mensagem original (pode conter PEM).
-        return { ok: false, status: 0, kind: 'network', codes: [{ code: 'CLIENT_CONFIG', message: '' }] };
+        // Falha ao criar o cliente mTLS (nada foi enviado): nunca propagar a mensagem original (pode conter PEM).
+        return {
+          ok: false, status: 0, kind: 'client_config', codes: [{ code: 'CLIENT_CONFIG', message: '' }],
+          meta: { httpStatus: 0, responseKeys: [] },
+        };
       }
       const name = (e as { name?: string })?.name;
       const kind = name === 'AbortError' || name === 'TimeoutError' ? 'timeout' : 'network';
-      return { ok: false, status: 0, kind, codes: [] };
+      return { ok: false, status: 0, kind, codes: [], meta: { httpStatus: 0, responseKeys: [] } };
     } finally {
       try { mtls?.close(); } catch { /* ignore */ }
     }
     let parsed: unknown = undefined;
     if (text) { try { parsed = JSON.parse(text); } catch { /* corpo não-JSON */ } }
     const s = res.status;
-    if (s >= 200 && s < 300) return { ok: true, status: s, data: onOk(s, parsed) };
-    if (s === 401 || s === 403) return { ok: false, status: s, kind: 'auth', codes: parseErrorBody(parsed) };
+    const meta: ApiMeta = { httpStatus: s, responseKeys: topLevelKeys(parsed) };
+    if (s >= 200 && s < 300) return { ok: true, status: s, data: onOk(s, parsed), meta };
+    if (s === 401 || s === 403) return { ok: false, status: s, kind: 'auth', codes: parseErrorBody(parsed), meta };
     const codes = parseErrorBody(parsed);
     if (s === 503 || s === 429) {
       const ra = retryAfter(res.headers.get('retry-after'));
-      return { ok: false, status: s, kind: 'unavailable', codes: s === 429 ? codes : [], ...(ra === undefined ? {} : { retryAfterSeconds: ra }) };
+      return {
+        ok: false, status: s, kind: 'unavailable', codes: s === 429 ? codes : [], meta,
+        ...(ra === undefined ? {} : { retryAfterSeconds: ra }),
+      };
     }
     const http = [{ code: `HTTP_${s}`, message: '' }];
     if (s >= 500 && (s === 502 || s === 504 || !codes.length)) {
-      return { ok: false, status: s, kind: 'uncertain', codes: s === 502 || s === 504 ? (codes.length ? codes : http) : http };
+      return { ok: false, status: s, kind: 'uncertain', codes: s === 502 || s === 504 ? (codes.length ? codes : http) : http, meta };
     }
-    return { ok: false, status: s, kind: 'rejected', codes: codes.length ? codes : http };
+    return { ok: false, status: s, kind: 'rejected', codes: codes.length ? codes : http, meta };
   }
 
   const obj = (p: unknown) => (p && typeof p === 'object' ? p as Record<string, unknown> : {});
@@ -135,7 +159,7 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
     postDps: (gz) => request('POST', PATHS.nfse(), { [BODY_DPS]: gz }, (_s, p) => obj(p) as { chaveAcesso?: string; nfseXmlGZipB64?: string }),
     headDps: async (id) => {
       const r = await request('HEAD', PATHS.dps(id), undefined, () => ({ exists: true }));
-      if (!r.ok && r.status === 404) return { ok: true, status: 404, data: { exists: false } };
+      if (!r.ok && r.status === 404) return { ok: true, status: 404, data: { exists: false }, meta: r.meta };
       return r;
     },
     getDps: (id) => request('GET', PATHS.dps(id), undefined, (_s, p) => obj(p) as { chaveAcesso: string }),

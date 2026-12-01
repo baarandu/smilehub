@@ -71,11 +71,12 @@ function req(opts: { token?: string; body?: unknown; raw?: string; method?: stri
   });
 }
 
-type Seen = { calls: number; chave?: string; gz?: string; env?: string };
+type Seen = { calls: number; chave?: string; gz?: string; env?: string; certPem?: string };
 async function run(db: FakeSupabase, r: Request, result: ApiResult<unknown> = { ok: true, status: 201, data: {} }) {
   const seen: Seen = { calls: 0 };
   const makeClient = (o: { env: "test"; certPem: string; keyPem: string }) => {
     seen.env = o.env;
+    seen.certPem = o.certPem;
     return {
       postEvento: (chave: string, gz: string) => {
         seen.calls++;
@@ -237,4 +238,60 @@ Deno.test("clínica sem o recurso NFS-e: mesmo 403 de nota alheia, nota intacta,
   assertEquals(db.updates.length, 0);
   assertEquals(db.tables.audit_logs.length, 0);
   assert(!tables.includes("nfse_issuer_credentials"));
+});
+
+Deno.test("cadeia no certificado: evento assinado com UM X509Certificate (titular) e mTLS com a cadeia completa", async () => {
+  const fc = await makeTestCert({ cn: "CLINICA TESTE", cnpj: "12345678000195", withCa: true });
+  const p = parsePfx(fc.pfx, fc.password);
+  const chain = [p.certPem, ...p.chainPem].join("\n");
+  const db = await seed();
+  const k = await encryptCredential(p.keyPem, ISSUER, "key", KEY);
+  const c = await encryptCredential(chain, ISSUER, "chain", KEY);
+  Object.assign(db.tables.nfse_issuer_credentials[0], {
+    key_ciphertext: k.ciphertext, key_iv: k.iv, cert_chain_ciphertext: c.ciphertext, chain_iv: c.iv,
+  });
+  const r = await run(db, req({ token: "tok-admin" }));
+  assertEquals(r.status, 200);
+  assertEquals(r.seen.certPem, chain);
+  const xml = await unpackXml(r.seen.gz!);
+  assertEquals(xml.match(/<X509Certificate>/g)?.length, 1);
+  const s = await verifyXmlsec(xml, fc.certPemPath, "infPedReg");
+  assert(s.ok, s.stderr);
+});
+
+Deno.test("client_config (falha local do mTLS): 500 client_config, nota intacta, log com stage", async () => {
+  const db = await seed();
+  const r = await run(db, req({ token: "tok-admin" }), {
+    ok: false, status: 0, kind: "client_config", codes: [{ code: "CLIENT_CONFIG", message: "" }],
+    meta: { httpStatus: 0, responseKeys: [] },
+  });
+  assertEquals(r.status, 500);
+  assertEquals(r.body, { code: "client_config" });
+  assertEquals(doc(db).status, "issued");
+  assertEquals(doc(db).canceled_at ?? null, null);
+  assert(r.out.includes("client_config"));
+});
+
+Deno.test("auditoria: http_status e nomes das chaves da resposta, nunca valores", async () => {
+  const db = await seed();
+  const r = await run(db, req({ token: "tok-admin" }), {
+    ok: true, status: 201, data: { eventoXmlGZipB64: "VALOR-SECRETO" },
+    meta: { httpStatus: 201, responseKeys: ["eventoXmlGZipB64"] },
+  });
+  assertEquals(r.status, 200);
+  const a = db.tables.audit_logs.find((x) => x.action === "NFSE_TEST_CANCEL")!;
+  const d = a.new_data as Record<string, unknown>;
+  assertEquals(d.http_status, 201);
+  assertEquals(d.response_keys, ["eventoXmlGZipB64"]);
+  assertFalse(JSON.stringify(a).includes("VALOR-SECRETO"));
+});
+
+Deno.test("certificado vencido: 400 expired, governo nunca chamado, nota intacta", async () => {
+  const db = await seed();
+  db.tables.nfse_issuers[0].cert_valid_until = new Date(NOW.getTime() - 60_000).toISOString();
+  const r = await run(db, req({ token: "tok-admin" }));
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "expired" });
+  assertEquals(r.seen.calls, 0);
+  assertEquals(doc(db).status, "issued");
 });
