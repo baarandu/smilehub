@@ -2214,6 +2214,233 @@ export type Database = {
         }
         Relationships: []
       }
+      nfse_cert_attempts: {
+        Row: {
+          attempted_at: string
+          id: number
+          issuer_id: string
+        }
+        Insert: {
+          attempted_at?: string
+          id?: number
+          issuer_id: string
+        }
+        Update: {
+          attempted_at?: string
+          id?: number
+          issuer_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "nfse_cert_attempts_issuer_id_fkey"
+            columns: ["issuer_id"]
+            isOneToOne: false
+            referencedRelation: "nfse_issuers"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      nfse_dps_sequences: {
+        Row: {
+          environment: string
+          issuer_id: string
+          last_number: number
+          series: string
+        }
+        Insert: {
+          environment: string
+          issuer_id: string
+          last_number?: number
+          series: string
+        }
+        Update: {
+          environment?: string
+          issuer_id?: string
+          last_number?: number
+          series?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "nfse_dps_sequences_issuer_id_fkey"
+            columns: ["issuer_id"]
+            isOneToOne: false
+            referencedRelation: "nfse_issuers"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      nfse_issuer_credentials: {
+        Row: {
+          cert_chain_ciphertext: string
+          chain_iv: string
+          issuer_id: string
+          key_ciphertext: string
+          key_iv: string
+          key_version: number
+          updated_at: string
+          updated_by: string | null
+        }
+        Insert: {
+          cert_chain_ciphertext: string
+          chain_iv: string
+          issuer_id: string
+          key_ciphertext: string
+          key_iv: string
+          key_version: number
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Update: {
+          cert_chain_ciphertext?: string
+          chain_iv?: string
+          issuer_id?: string
+          key_ciphertext?: string
+          key_iv?: string
+          key_version?: number
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "nfse_issuer_credentials_issuer_id_fkey"
+            columns: ["issuer_id"]
+            isOneToOne: true
+            referencedRelation: "nfse_issuers"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      nfse_issuers: {
+        Row: {
+          address_complement: string | null
+          address_district: string | null
+          address_number: string | null
+          address_street: string | null
+          address_uf: string | null
+          address_zip: string | null
+          cert_document: string | null
+          cert_document_type: string | null
+          cert_subject: string | null
+          cert_uploaded_at: string | null
+          cert_uploaded_by: string | null
+          cert_valid_until: string | null
+          city_ibge_code: string | null
+          clinic_id: string
+          created_at: string
+          created_by: string | null
+          default_description: string | null
+          dentist_id: string | null
+          document: string
+          document_type: string
+          holder_cpf: string | null
+          ibs_cbs_class_code: string | null
+          ibs_cbs_cst: string | null
+          id: string
+          iss_rate: number | null
+          kind: string
+          legal_name: string
+          municipal_registration: string | null
+          person_kind: string
+          production_approved_at: string | null
+          production_approved_by: string | null
+          service_code: string
+          simples_anexo: string | null
+          simples_apuracao: string | null
+          special_regime: string
+          status: string
+          tax_regime: string
+          updated_at: string
+        }
+        Insert: {
+          address_complement?: string | null
+          address_district?: string | null
+          address_number?: string | null
+          address_street?: string | null
+          address_uf?: string | null
+          address_zip?: string | null
+          cert_document?: string | null
+          cert_document_type?: string | null
+          cert_subject?: string | null
+          cert_uploaded_at?: string | null
+          cert_uploaded_by?: string | null
+          cert_valid_until?: string | null
+          city_ibge_code?: string | null
+          clinic_id: string
+          created_at?: string
+          created_by?: string | null
+          default_description?: string | null
+          dentist_id?: string | null
+          document: string
+          document_type: string
+          holder_cpf?: string | null
+          ibs_cbs_class_code?: string | null
+          ibs_cbs_cst?: string | null
+          id?: string
+          iss_rate?: number | null
+          kind?: string
+          legal_name: string
+          municipal_registration?: string | null
+          person_kind: string
+          production_approved_at?: string | null
+          production_approved_by?: string | null
+          service_code?: string
+          simples_anexo?: string | null
+          simples_apuracao?: string | null
+          special_regime?: string
+          status?: string
+          tax_regime: string
+          updated_at?: string
+        }
+        Update: {
+          address_complement?: string | null
+          address_district?: string | null
+          address_number?: string | null
+          address_street?: string | null
+          address_uf?: string | null
+          address_zip?: string | null
+          cert_document?: string | null
+          cert_document_type?: string | null
+          cert_subject?: string | null
+          cert_uploaded_at?: string | null
+          cert_uploaded_by?: string | null
+          cert_valid_until?: string | null
+          city_ibge_code?: string | null
+          clinic_id?: string
+          created_at?: string
+          created_by?: string | null
+          default_description?: string | null
+          dentist_id?: string | null
+          document?: string
+          document_type?: string
+          holder_cpf?: string | null
+          ibs_cbs_class_code?: string | null
+          ibs_cbs_cst?: string | null
+          id?: string
+          iss_rate?: number | null
+          kind?: string
+          legal_name?: string
+          municipal_registration?: string | null
+          person_kind?: string
+          production_approved_at?: string | null
+          production_approved_by?: string | null
+          service_code?: string
+          simples_anexo?: string | null
+          simples_apuracao?: string | null
+          special_regime?: string
+          status?: string
+          tax_regime?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "nfse_issuers_clinic_id_fkey"
+            columns: ["clinic_id"]
+            isOneToOne: false
+            referencedRelation: "clinics"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       patient_documents: {
         Row: {
           category: string | null
@@ -3265,6 +3492,22 @@ export type Database = {
             }
             Returns: string
           }
+      nfse_reserve_dps: {
+        Args: {
+          p_city_ibge: string
+          p_doc: string
+          p_doc_type: string
+          p_environment: string
+          p_financial_transaction_id: string | null
+          p_issuer_id: string
+          p_series: string
+        }
+        Returns: {
+          document_id: string
+          dps_id: string
+          dps_number: number
+        }[]
+      }
       record_heartbeat: { Args: never; Returns: undefined }
       seed_default_tax_rates: {
         Args: { p_clinic_id: string }

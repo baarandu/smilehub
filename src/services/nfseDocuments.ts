@@ -14,6 +14,10 @@ import type {
 
 const BUCKET = 'nfse-documents';
 
+// Notas de teste (produção restrita, sem validade fiscal) ficam só na tela de
+// configuração do emissor. Todo leitor de nfse_documents aqui filtra produção.
+const PRODUCTION = 'production';
+
 function buildStoragePath(clinicId: string, invoiceNumber: string, ext: 'xml' | 'pdf'): string {
   const safe = invoiceNumber.replace(/[^a-zA-Z0-9-_]/g, '_');
   const ts = Date.now();
@@ -117,6 +121,7 @@ export const nfseDocumentsService = {
       .from('nfse_documents')
       .select('*')
       .eq('patient_id', patientId)
+      .eq('environment', PRODUCTION)
       .order('issue_date', { ascending: false });
     if (error) throw error;
     return (data || []) as NfseDocument[];
@@ -127,6 +132,7 @@ export const nfseDocumentsService = {
       .from('nfse_documents')
       .select('*')
       .eq('financial_transaction_id', transactionId)
+      .eq('environment', PRODUCTION)
       .order('issue_date', { ascending: false });
     if (error) throw error;
     return (data || []) as NfseDocument[];
@@ -142,6 +148,7 @@ export const nfseDocumentsService = {
       .from('nfse_documents')
       .select('*, patient:patients(name)')
       .eq('clinic_id', clinicId)
+      .eq('environment', PRODUCTION)
       .gte('issue_date', start)
       .lte('issue_date', end)
       .order('issue_date', { ascending: false });
@@ -211,6 +218,7 @@ export const nfseDocumentsService = {
       .select('financial_transaction_id')
       .eq('clinic_id', clinicId)
       .in('financial_transaction_id', txIds)
+      .eq('environment', PRODUCTION)
       .neq('status', 'canceled');
     const linkedSet = new Set((linkedNfse || []).map((n) => n.financial_transaction_id));
 
@@ -254,6 +262,7 @@ export const nfseDocumentsService = {
       .eq('budget_id', input.budget_id)
       .eq('tooth_index', input.tooth_index)
       .eq('issued_externally', true)
+      .eq('environment', PRODUCTION)
       .neq('status', 'canceled')
       .maybeSingle();
     if (existingExternal) return existingExternal as NfseDocument;
@@ -265,6 +274,7 @@ export const nfseDocumentsService = {
       .eq('budget_id', input.budget_id)
       .eq('tooth_index', input.tooth_index)
       .eq('issued_externally', false)
+      .eq('environment', PRODUCTION)
       .neq('status', 'canceled')
       .maybeSingle();
     if (existingFull) {
