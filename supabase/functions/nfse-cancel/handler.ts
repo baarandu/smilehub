@@ -144,10 +144,15 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
         codes: r.codes.map((c) => ({ code: c.code, message: friendlyMessage(c.code) })),
       });
     }
-    // unavailable | timeout | network | uncertain: nota intacta. Em timeout/network/uncertain o evento
-    // pode ter sido registrado; uma nova tentativa pode voltar rejeitada por evento já existente.
-    audit("unavailable");
-    const out: Record<string, unknown> = { code: "government_unavailable" };
+    // unavailable | timeout | network | uncertain: o governo não confirmou. A nota NUNCA vira canceled sem
+    // confirmação: continua issued, sem tocar em canceled_at/cancellation_reason. Em timeout/network/uncertain
+    // o evento pode ter sido registrado; uma nova tentativa pode voltar rejeitada por evento já existente.
+    audit("unconfirmed");
+    const out: Record<string, unknown> = {
+      code: "cancel_unconfirmed",
+      document_id: doc.id,
+      message: "Cancelamento em verificação — o governo não confirmou. Tente novamente mais tarde.",
+    };
     if (r.retryAfterSeconds !== undefined) out.retryAfterSeconds = r.retryAfterSeconds;
     return json(503, out);
   } catch (e) {

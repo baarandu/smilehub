@@ -159,14 +159,28 @@ Deno.test("auth: 400 certificate_rejected, nota intacta", async () => {
   assertEquals(doc(db).status, "issued");
 });
 
-Deno.test("unavailable/timeout/network/uncertain: 503 government_unavailable, nota intacta", async () => {
-  for (const kind of ["unavailable", "timeout", "network", "uncertain"] as const) {
+for (const kind of ["timeout", "network", "uncertain", "unavailable"] as const) {
+  Deno.test(`${kind}: nunca cancela sem confirmação — issued, canceled_at nulo, 503 cancel_unconfirmed`, async () => {
     const db = await seed();
-    const r = await run(db, req({ token: "tok-admin" }), fail(kind, 503, { retryAfterSeconds: 10 }));
+    const r = await run(db, req({ token: "tok-admin" }), fail(kind, kind === "uncertain" ? 502 : kind === "unavailable" ? 503 : 0, { retryAfterSeconds: 10 }));
     assertEquals(r.status, 503);
-    assertEquals(r.body, { code: "government_unavailable", retryAfterSeconds: 10 });
+    assertEquals(r.body, {
+      code: "cancel_unconfirmed",
+      document_id: DOC,
+      message: "Cancelamento em verificação — o governo não confirmou. Tente novamente mais tarde.",
+      retryAfterSeconds: 10,
+    });
     assertEquals(doc(db).status, "issued");
-  }
+    assertEquals(doc(db).canceled_at ?? null, null);
+    assertEquals(doc(db).cancellation_reason ?? null, null);
+    assertFalse(db.updates.some((u) => u.table === "nfse_documents"));
+  });
+}
+
+Deno.test("cancel_unconfirmed sem Retry-After: campo omitido", async () => {
+  const db = await seed();
+  const r = await run(db, req({ token: "tok-admin" }), fail("timeout", 0));
+  assertEquals(Object.keys(r.body).sort(), ["code", "document_id", "message"]);
 });
 
 Deno.test("não-admin, nota de outra clínica e inexistente: mesmo 403", async () => {

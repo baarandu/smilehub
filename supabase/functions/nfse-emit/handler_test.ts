@@ -183,6 +183,31 @@ Deno.test("emissor test_ok continua test_ok; sem XML na resposta: issued sem xml
   assertEquals(issuer(db).status, "test_ok");
 });
 
+Deno.test("2xx sem chaveAcesso: pending_check (nunca issued sem chave), 202, XML guardado, emissor não promovido", async () => {
+  for (const data of [{ nfseXmlGZipB64: await packXml(NFSE_XML) }, { chaveAcesso: "" }, {}]) {
+    const db = await seed();
+    const r = await run(db, req({ token: "tok-admin" }), { ok: true, status: 201, data });
+    assertEquals(r.status, 202);
+    const doc = onlyDoc(db);
+    assertEquals(r.body, { document_id: doc.id, status: "pending_check" });
+    assertEquals(doc.status, "pending_check");
+    assertFalse(db.updates.some((u) => u.table === "nfse_documents" && u.patch.status === "issued"));
+    assertEquals(doc.access_key ?? null, null);
+    assertEquals(doc.rejection_code ?? null, null);
+    assertEquals(doc.rejection_message ?? null, null);
+    assertEquals(doc.invoice_number, doc.dps_id);
+    assertEquals(db.rpcCalls.filter((c) => c.fn === "nfse_reserve_dps").length, 1);
+    assertEquals(issuer(db).status, "verified");
+    const path = `nfse/${CLINIC}/test/${doc.dps_id}.xml`;
+    if ("nfseXmlGZipB64" in data) {
+      assertEquals(db.objects.get(`nfse-documents/${path}`)?.body, NFSE_XML);
+      assertEquals(doc.xml_url, path);
+    } else {
+      assertEquals(db.objects.size, 0);
+    }
+  }
+});
+
 Deno.test("rejeição: rejected com código, DPS não assinada no bucket, emissor continua verified", async () => {
   const db = await seed();
   const r = await run(db, req({ token: "tok-admin" }), fail("rejected", 400, { codes: [{ code: "E0129", message: "x" }, { code: "E9999", message: "y" }] }));

@@ -256,6 +256,20 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
         if (await upload(path, nfseXml)) xmlUrl = path;
         else log.warn("falha ao guardar XML da NFS-e", { document_id: documentId });
       }
+      if (!accessKey) {
+        // 2xx sem chave utilizável (campos da resposta ainda não confirmados): nunca registrar "issued" sem
+        // chave. Fica em verificação com a mesma DPS; o XML devolvido (se houver) já foi guardado.
+        const pending: Record<string, unknown> = {
+          status: "pending_check",
+          rejection_code: null,
+          rejection_message: null,
+          last_attempt_at: attemptAt,
+        };
+        if (xmlUrl) pending.xml_url = xmlUrl;
+        if (!(await updateDoc(pending))) throw new Error("pending_update_failed");
+        audit("ok_without_key_pending_check");
+        return json(202, { document_id: documentId, status: "pending_check" });
+      }
       const issued: Record<string, unknown> = {
         status: "issued",
         access_key: accessKey,
