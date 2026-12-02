@@ -59,3 +59,17 @@ Deno.test("dhEmi sai com fuso -03:00 e sem milissegundos", () => {
   const xml = buildDpsXml({ ...SAMPLE, issuedAt: new Date("2026-12-01T13:30:05Z") });
   assertStringIncludes(xml, "<dhEmi>2026-12-01T10:30:05-03:00</dhEmi>");
 });
+
+Deno.test("DPS de teste (tpAmb=2) valida no XSD da produção restrita e traz finNFSe=0 logo após tpEmit", async () => {
+  const xml = buildDpsXml({ ...SAMPLE, environment: "test" });
+  const r = await validateXsd(xml, "dpsProdRest");
+  assertEquals(r.ok, true, r.stderr);
+  assertEquals(/<tpEmit>1<\/tpEmit><finNFSe>0<\/finNFSe><cLocEmi>/.test(xml), true);
+});
+
+Deno.test("DPS de produção (tpAmb=1) segue o leiaute atual: sem finNFSe e valida no XSD de produção", async () => {
+  const xml = buildDpsXml({ ...SAMPLE, environment: "production" });
+  assertEquals(xml.includes("finNFSe"), false);
+  const r = await validateXsd(xml, "dps");
+  assertEquals(r.ok, true, r.stderr);
+});

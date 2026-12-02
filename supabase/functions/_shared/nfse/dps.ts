@@ -84,6 +84,9 @@ export function buildDpsXml(i: DpsInput): string {
   el(inf, "nDPS", String(i.number));
   el(inf, "dCompet", i.competence);
   el(inf, "tpEmit", "1");
+  // Produção restrita (leiaute de 24/11/2026, NT 009) exige finNFSe (0 = NFS-e regular) aqui; a produção
+  // (leiaute 09/02/2026) ainda recusa o campo. Rever quando o governo publicar a data de virada na produção.
+  if (i.environment === "test") el(inf, "finNFSe", "0");
   el(inf, "cLocEmi", i.cityIbge);
 
   const prest = el(inf, "prest");
@@ -96,6 +99,9 @@ export function buildDpsXml(i: DpsInput): string {
   const toma = el(inf, "toma");
   el(toma, "CPF", i.taker.cpf);
   el(toma, "xNome", sanitizeXmlText(i.taker.name));
+  // Produção restrita: indDest obrigatório. 0 = destinatário é o próprio tomador.
+  // TODO fase 2: pagador ≠ paciente → indDest 1 + grupo dest (paciente).
+  if (i.environment === "test") el(inf, "indDest", "0");
 
   const serv = el(inf, "serv");
   el(el(serv, "locPrest"), "cLocPrestacao", i.cityIbge);

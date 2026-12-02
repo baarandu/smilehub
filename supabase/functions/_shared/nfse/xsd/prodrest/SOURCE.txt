@@ -1,0 +1,5 @@
+Fonte: https://www.gov.br/nfse/pt-br/biblioteca/documentacao-tecnica/producao-restrita/esquemas-xsd-producao-restrita-20261124.zip
+Baixado em: 2026-12-01. sha256 do zip: 1ca83c1a7929f6d5684c9a17700fe3d3a375e4ea12b7ccb832bfc369768902c0
+Leiaute em uso na PRODUÇÃO RESTRITA (tpAmb=2). Diferença que nos afeta: infDPS exige finNFSe (0 = regular)
+logo após tpEmit/cMotivoEmisTI e antes de cLocEmi. A produção (tpAmb=1) segue o leiaute da pasta xsd/
+(20260209), que recusa finNFSe em infDPS. Sem patch local (o pattern de TSSerieDPS já veio corrigido).
