@@ -29,9 +29,12 @@ export type DocRow = {
   service_value: number | string;
   attempt_count?: number | null;
   queued_since?: string | null;
+  /** status atual da linha (recuperação: decide fila × pending_check e o que manter) */
+  status?: string;
 };
 
 export type SendResult = {
+  /** client_config na recuperação: nada foi enviado e o status da linha NÃO mudou */
   status: Outcome;
   documentId: string;
   accessKey?: string;
@@ -106,8 +109,17 @@ export async function sendReservedDps(
   deps: SendDeps,
   ctx: IssuerContext,
   doc: DocRow,
-  opts: { checkFirst: boolean },
+  opts: {
+    checkFirst: boolean;
+    /**
+     * Recuperação (nfse-recover): falha local/relé (client_config) ou antes do envio não muda o status
+     * (só registra a tentativa); 503/429 só mantém/põe em fila nota que já estava `queued` (nunca chegou);
+     * pending_check/processing com 503 continuam pending_check.
+     */
+    recover?: boolean;
+  },
 ): Promise<SendResult> {
+  const recover = opts.recover === true;
   const { supabase, client, clock, log } = deps;
   const audit = deps.audit ?? (() => {});
   const { issuer, leafPem, keyPem } = ctx;
@@ -152,6 +164,31 @@ export async function sendReservedDps(
       }))
     ) throw new Error("pending_update_failed");
     return { status: "pending_check", documentId };
+  };
+
+  // Recuperação: nada foi enviado; o status fica como está, só a tentativa é registrada.
+  const keepStatus = async (attemptAt: string, outcome: string, r?: ApiResult<unknown>): Promise<SendResult> => {
+    await updateDoc({ attempt_count: attempt, last_attempt_at: attemptAt });
+    audit(outcome, r);
+    log.warn("tentativa sem envio; status mantido", { stage: outcome, document_id: documentId });
+    return { status: "client_config", documentId };
+  };
+  const queue = async (attemptAt: string, retryAfterSeconds: number | undefined): Promise<SendResult> => {
+    const next = nextAttemptAt(new Date(attemptAt), attempt, retryAfterSeconds).toISOString();
+    if (
+      !(await updateDoc({
+        status: "queued",
+        rejection_code: null,
+        rejection_message: null,
+        next_attempt_at: next,
+        queued_since: doc.queued_since ?? attemptAt,
+        attempt_count: attempt,
+        last_attempt_at: attemptAt,
+      }))
+    ) throw new Error("queued_update_failed");
+    const out: SendResult = { status: "queued", documentId, nextAttemptAt: next };
+    if (retryAfterSeconds !== undefined) out.retryAfterSeconds = retryAfterSeconds;
+    return out;
   };
 
   // Grava issued a partir da chave; busca o XML da NFS-e se não veio junto.
@@ -229,6 +266,13 @@ export async function sendReservedDps(
   if (opts.checkFirst) {
     const h = await client.headDps(doc.dps_id);
     const at = clock().toISOString();
+    if (!h.ok && recover && h.kind === "client_config") return keepStatus(at, "client_config_kept", h);
+    if (!h.ok && recover && h.kind === "unavailable" && doc.status === "queued") {
+      // governo fora do ar também na consulta: a nota da fila continua na fila (sem POST)
+      const out = await queue(at, h.retryAfterSeconds);
+      audit("check_unavailable_queued", h);
+      return out;
+    }
     if (!h.ok) {
       // não dá para saber se a DPS chegou: nunca reenviar no escuro
       audit("check_uncertain", h);
@@ -255,6 +299,10 @@ export async function sendReservedDps(
       log.error("Id da DPS não confere com o emissor", { document_id: documentId, stage: "dps_id_mismatch" });
       throw e;
     }
+    if (recover) {
+      await keepStatus(now.toISOString(), "build_failed_kept");
+      throw new Error("build_failed");
+    }
     await markRejected("INTERNAL_ERROR", "Falha interna antes do envio.");
     throw new Error("build_failed");
   }
@@ -263,6 +311,10 @@ export async function sendReservedDps(
     // Assinatura só com o certificado do titular; a cadeia vai apenas no mTLS.
     packed = await packXml(signXml(dpsXml, "infDPS", keyPem, leafPem));
   } catch {
+    if (recover) {
+      await keepStatus(now.toISOString(), "sign_failed_kept");
+      throw new Error("sign_failed");
+    }
     await markRejected("INTERNAL_ERROR", "Falha interna antes do envio.");
     throw new Error("sign_failed");
   }
@@ -296,6 +348,8 @@ export async function sendReservedDps(
   switch (outcome) {
     case "client_config": {
       // Falha LOCAL do mTLS ou recusa do relé antes do governo: nada foi enviado.
+      // Na recuperação o status fica (fila continua fila, pending_check continua pending_check).
+      if (recover) return keepStatus(attemptAt, "client_config_kept", r);
       await markRejected("CLIENT_CONFIG", "Falha de configuração do certificado no servidor.");
       audit("client_config", r);
       log.error("falha no envio da DPS", { stage: "client_config", document_id: documentId });
@@ -314,22 +368,13 @@ export async function sendReservedDps(
       return { status: "cert_rejected", documentId };
     }
     case "queued": {
-      const retryAfterSeconds = r.retryAfterSeconds;
-      const next = nextAttemptAt(new Date(attemptAt), attempt, retryAfterSeconds).toISOString();
-      if (
-        !(await updateDoc({
-          status: "queued",
-          rejection_code: null,
-          rejection_message: null,
-          next_attempt_at: next,
-          queued_since: doc.queued_since ?? attemptAt,
-          attempt_count: attempt,
-          last_attempt_at: attemptAt,
-        }))
-      ) throw new Error("queued_update_failed");
+      if (recover && doc.status !== "queued") {
+        // só nota que NUNCA chegou ao governo entra na fila; incerta continua pending_check
+        audit("unavailable_pending_check", r);
+        return pendingCheck(attemptAt);
+      }
+      const out = await queue(attemptAt, r.retryAfterSeconds);
       audit("queued", r);
-      const out: SendResult = { status: "queued", documentId, nextAttemptAt: next };
-      if (retryAfterSeconds !== undefined) out.retryAfterSeconds = retryAfterSeconds;
       return out;
     }
     case "rejected": {

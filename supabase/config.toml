@@ -29,3 +29,9 @@ verify_jwt = false
 
 [functions.accounting-agent-v2]
 verify_jwt = false
+
+# NFS-e: recuperação de notas incertas / fila. Chamada pelo pg_cron (pg_net) sem JWT de usuário,
+# autenticada pelo header x-nfse-cron (NFSE_CRON_SECRET, comparação em tempo constante). O botão
+# "Verificar" manda o JWT do membro, validado no handler com auth.getUser antes de qualquer leitura.
+[functions.nfse-recover]
+verify_jwt = false
