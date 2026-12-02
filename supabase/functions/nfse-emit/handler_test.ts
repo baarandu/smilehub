@@ -615,14 +615,37 @@ Deno.test("pagamento antes do corte → 400 before_cutoff; sem data de corte →
   }
 });
 
-Deno.test("crédito do paciente e despesa → 400 com o código do banco, nada reservado", async () => {
-  for (const [ft, code] of [[{ category: "Crédito do Paciente" }, "patient_credit"], [{ type: "expense" }, "not_income"]] as const) {
-    const db = await seedPay({ ft });
-    const r = await call(db, EMIT, "tok-admin", fakeClient(ok));
-    assertEquals(r.status, 400);
-    assertEquals(r.body, { code });
-    assertEquals(reserves(db).length, 0);
-  }
+Deno.test("despesa → 400 not_income, nada reservado", async () => {
+  const db = await seedPay({ ft: { type: "expense" } });
+  const r = await call(db, EMIT, "tok-admin", fakeClient(ok));
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "not_income" });
+  assertEquals(reserves(db).length, 0);
+});
+
+// Task 7c (decisão de 02/12/2026): a nota do crédito do paciente sai no DEPÓSITO,
+// a partir da data de corte; antes dela o depósito é bloqueado como qualquer receita.
+Deno.test("depósito de crédito do paciente a partir do corte → prévia sem bloqueio e emite", async () => {
+  const ft = { category: "Crédito do Paciente", related_entity_id: null, tooth_index: null };
+  const db = await seedPay({ ft });
+  const p = await call(db, PREVIEW, "tok-admin", fakeClient(ok));
+  assertEquals(p.status, 200);
+  assertEquals(p.body.blocks, []);
+  const f = fakeClient(ok);
+  const r = await call(db, EMIT, "tok-admin", f);
+  assertEquals(r.status, 200);
+  assertEquals(r.body.status, "issued");
+  assertEquals(reserves(db).length, 1);
+  assertEquals(f.posts.length, 1);
+});
+
+Deno.test("depósito de crédito do paciente antes do corte → 400 before_cutoff, nada reservado", async () => {
+  const ft = { category: "Crédito do Paciente", related_entity_id: null, tooth_index: null };
+  const db = await seedPay({ ft, issuer: { app_emission_start_date: "2026-12-01" } });
+  const r = await call(db, EMIT, "tok-admin", fakeClient(ok));
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "before_cutoff" });
+  assertEquals(reserves(db).length, 0);
 });
 
 Deno.test("tomador sem documento → 400 taker_document_missing antes de reservar (teste e produção)", async () => {

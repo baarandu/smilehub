@@ -131,7 +131,7 @@ export class FakeSupabase {
     const issuer = (this.tables.nfse_issuers ?? []).find((i) => i.clinic_id === ft.clinic_id);
     if (ft.type !== "income") return ["not_income"];
     const out: string[] = [];
-    if (ft.category === "Crédito do Paciente") out.push("patient_credit");
+    // depósito de 'Crédito do Paciente' não tem bloqueio próprio (Task 7c)
     if (!ft.date) out.push("payment_date_missing");
     const active = this.activeDoc(ftId, env);
     if (active) out.push(active.issuer_id ? "active_note" : "external_note");

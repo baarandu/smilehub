@@ -76,6 +76,35 @@ export function summarizeNfseDocs(docs: Array<{ status: string; service_value: n
   };
 }
 
+export const PATIENT_CREDIT_CATEGORY = 'Crédito do Paciente';
+
+/**
+ * Receita que pode receber nota (mesma regra de get_payments_without_nfse).
+ * Depósito de crédito do paciente só a partir da data de corte do emissor
+ * (Task 7c, decisão de 02/12/2026); sem corte, ou antes dele, fica fora.
+ * Datas no formato YYYY-MM-DD (comparação de texto = comparação de data).
+ */
+export function isNfseEligibleIncome(
+  t: { category: string | null; date: string | null },
+  cutoff: string | null,
+): boolean {
+  if (t.category !== PATIENT_CREDIT_CATEGORY) return true;
+  return !!cutoff && !!t.date && t.date >= cutoff;
+}
+
+/** Data de corte do emissor da clínica; sem emissor, sem corte ou erro de leitura → null. */
+async function getEmissionCutoff(clinicId: string): Promise<string | null> {
+  const { data, error } = await supabase
+    .from('nfse_issuers')
+    .select('app_emission_start_date')
+    .eq('clinic_id', clinicId)
+    .eq('kind', 'account')
+    .maybeSingle();
+  // falha fechada: sem saber o corte, nenhum depósito de crédito entra
+  if (error) return null;
+  return (data as { app_emission_start_date?: string | null } | null)?.app_emission_start_date ?? null;
+}
+
 function isActiveIndexViolation(error: { code?: string; message?: string; details?: string }): boolean {
   return error.code === '23505' && `${error.message ?? ''} ${error.details ?? ''}`.includes(ACTIVE_INDEX);
 }
@@ -273,20 +302,27 @@ export const nfseDocumentsService = {
     since.setMonth(since.getMonth() - limitMonths);
     const sinceStr = since.toISOString().slice(0, 10);
 
-    const { data, error } = await supabase
-      .from('financial_transactions')
-      .select('id, date, amount, patient_id, dentist_id, description')
-      .eq('clinic_id', clinicId)
-      .eq('type', 'income')
-      .eq('patient_id', patientId)
-      // Crédito do paciente não recebe nota fiscal — a nota é do procedimento
-      // que consumiu o crédito.
-      .or('category.is.null,category.neq."Crédito do Paciente"')
-      .gte('date', sinceStr)
-      .order('date', { ascending: false });
+    const [{ data: rows, error }, cutoff] = await Promise.all([
+      supabase
+        .from('financial_transactions')
+        .select('id, date, amount, patient_id, dentist_id, description, category')
+        .eq('clinic_id', clinicId)
+        .eq('type', 'income')
+        .eq('patient_id', patientId)
+        .gte('date', sinceStr)
+        .order('date', { ascending: false }),
+      getEmissionCutoff(clinicId),
+    ]);
     if (error) throw error;
 
-    if (!data || data.length === 0) return [];
+    // Depósito de crédito do paciente só a partir do corte (Task 7c).
+    // financial_transactions em types/database.ts está defasado (sem dentist_id).
+    type IncomeRow = {
+      id: string; date: string; amount: number | string; patient_id: string | null;
+      dentist_id: string | null; description: string | null; category: string | null;
+    };
+    const data = ((rows || []) as unknown as IncomeRow[]).filter((t) => isNfseEligibleIncome(t, cutoff));
+    if (data.length === 0) return [];
 
     // Filter out transactions that already have an active NFS-e
     const txIds = data.map((t) => t.id);

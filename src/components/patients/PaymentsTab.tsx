@@ -12,6 +12,7 @@ import { formatMoney, getToothDisplayName, formatDisplayDate, calculateBudgetSta
 import type { BudgetWithItems } from '@/types/database';
 import { PaymentMethodDialog, type PayerData } from './PaymentMethodDialog';
 import { financialService } from '@/services/financial';
+import { cashAmount, createsIncome } from './paymentAmounts';
 import { getPatientById } from '@/services/patients';
 import { incomeTaxService } from '@/services/incomeTaxService';
 import type { PJSource } from '@/types/incomeTax';
@@ -284,9 +285,9 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
       const effectivePaymentDate = paymentDate || toLocalDateString(new Date());
 
       // 2. Create Financial Transactions (if a payment method other than just credit was used)
-      if (method !== 'credit_balance') {
+      if (createsIncome(method)) {
         const discountAmount = breakdown?.discountAmount || 0;
-        const totalAmount = getItemValue(selectedItem) - discountAmount - creditUsed;
+        const totalAmount = cashAmount(getItemValue(selectedItem), discountAmount, creditUsed);
 
         // When anticipated (toggle on, or "antecipar automaticamente" enabled in settings),
         // the whole payment is a single revenue entry in the registration month.

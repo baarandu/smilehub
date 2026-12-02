@@ -239,10 +239,12 @@ BEGIN
       (1, 'manual mesmo amb.',  v_ft_manual,        'external_note'),
       (1, 'antes do corte',     v_ft_before,        'before_cutoff'),
       (1, 'despesa',            v_ft_expense,       'not_income'),
-      (1, 'credito',            v_ft_credit,        'patient_credit'),
-      (1, 'credito antigo',     v_ft_credit_before, 'patient_credit'),
+      -- crédito: desde a Task 7c (20261202_nfse_credit_deposit.sql) o depósito
+      -- segue as regras de qualquer receita (antes: 'patient_credit')
+      (1, 'credito',            v_ft_credit,        ''),
+      (1, 'credito antigo',     v_ft_credit_before, 'before_cutoff'),
       (1, 'sem data',           v_ft_nodate,        'payment_date_missing'),
-      (1, 'credito sem data',   v_ft_credit_nodate, 'patient_credit'),
+      (1, 'credito sem data',   v_ft_credit_nodate, 'payment_date_missing'),
       (1, 'parcela irma',       v_ft_sib_b,         ''),
       (2, 'sem corte',          v_ft_nocut,         'cutoff_not_set'),
       (2, 'despesa sem corte',  v_ft_expense,       'not_income'),
@@ -297,11 +299,12 @@ BEGIN
       v_seq_before, v_seq_after, v_created;
   END IF;
 
-  -- lista completa (prévia): crédito antigo tem os dois motivos, na ordem da reserva
+  -- lista completa (prévia): crédito antigo só tem o motivo do corte (a Task 7c
+  -- tirou 'patient_credit', que vinha antes dele)
   UPDATE public.nfse_issuers SET app_emission_start_date = DATE '2020-01-01' WHERE id = v_issuer;
   v_blocks := public.nfse_payment_blocks(v_ft_credit_before, 'test');
-  IF v_blocks IS DISTINCT FROM ARRAY['patient_credit', 'before_cutoff'] THEN
-    RAISE EXCEPTION 'FALHA: crédito antigo deveria dar {patient_credit,before_cutoff}, veio %', v_blocks;
+  IF v_blocks IS DISTINCT FROM ARRAY['before_cutoff'] THEN
+    RAISE EXCEPTION 'FALHA: crédito antigo deveria dar {before_cutoff} (Task 7c), veio %', v_blocks;
   END IF;
   -- nota ativa é por ambiente: em produção o pagamento idempotente está livre
   v_blocks := public.nfse_payment_blocks(v_ft_idem, 'production');

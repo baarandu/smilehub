@@ -72,7 +72,7 @@ vi.mock('@/services/clinicContext', () => ({
   getClinicContext: () => Promise.resolve({ clinicId: 'clinic-1', userId: 'user-1' }),
 }));
 
-import { nfseDocumentsService } from '@/services/nfseDocuments';
+import { nfseDocumentsService, isNfseEligibleIncome } from '@/services/nfseDocuments';
 
 function nfseReads(): Query[] {
   return queries.filter(
@@ -291,5 +291,67 @@ describe('nfseDocumentsService — só notas de produção', () => {
         invoice_number: '999', issue_date: '2026-11-10', service_value: 100, patient_id: 'p', dentist_id: 'd',
       }),
     ).rejects.toBe(original);
+  });
+});
+
+// Task 7c (decisão de 02/12/2026): a nota do crédito do paciente sai no DEPÓSITO,
+// a partir da data de corte do emissor da clínica. Antes do corte, ou sem
+// emissor/corte, o depósito fica fora (mesma regra de get_payments_without_nfse).
+describe('crédito do paciente — depósito entra só a partir do corte', () => {
+  beforeEach(() => {
+    queries.length = 0;
+    for (const k of Object.keys(responses)) delete responses[k];
+    delete overrides.single;
+    delete overrides.maybeSingle;
+    delete overrides.maybeSingleError;
+  });
+
+  it('isNfseEligibleIncome: depósito só com data >= corte; demais receitas sempre', () => {
+    const credit = (date: string | null) => ({ category: 'Crédito do Paciente', date });
+    expect(isNfseEligibleIncome(credit('2026-12-01'), '2026-12-01')).toBe(true);
+    expect(isNfseEligibleIncome(credit('2026-12-05'), '2026-12-01')).toBe(true);
+    expect(isNfseEligibleIncome(credit('2026-11-30'), '2026-12-01')).toBe(false);
+    expect(isNfseEligibleIncome(credit('2026-12-05'), null)).toBe(false);
+    expect(isNfseEligibleIncome(credit(null), '2026-12-01')).toBe(false);
+    expect(isNfseEligibleIncome({ category: 'Tratamento', date: '2020-01-01' }, null)).toBe(true);
+    expect(isNfseEligibleIncome({ category: null, date: '2020-01-01' }, '2026-12-01')).toBe(true);
+  });
+
+  const txs = () => [
+    { id: 'credit-after', date: '2026-12-05', amount: 300, patient_id: 'p', dentist_id: null, description: 'Crédito', category: 'Crédito do Paciente' },
+    { id: 'credit-before', date: '2026-11-20', amount: 200, patient_id: 'p', dentist_id: null, description: 'Crédito', category: 'Crédito do Paciente' },
+    { id: 'treat', date: '2026-11-10', amount: 100, patient_id: 'p', dentist_id: null, description: 'x', category: 'Tratamento' },
+  ];
+
+  it('getUnlinkedPaymentsByPatient inclui depósito após o corte e exclui antes', async () => {
+    responses.financial_transactions = txs();
+    responses.nfse_documents = [];
+    overrides.maybeSingle = { nfse_issuers: { app_emission_start_date: '2026-12-01' } };
+    const result = await nfseDocumentsService.getUnlinkedPaymentsByPatient('p');
+    expect(result.map((r) => r.transaction_id)).toEqual(['credit-after', 'treat']);
+    const issuerQ = queries.find((q) => q.table === 'nfse_issuers')!;
+    expect(issuerQ.calls).toEqual(expect.arrayContaining([
+      { method: 'eq', args: ['clinic_id', 'clinic-1'] },
+      { method: 'eq', args: ['kind', 'account'] },
+    ]));
+  });
+
+  it('getUnlinkedPaymentsByPatient sem emissor, sem corte ou com erro: nenhum depósito', async () => {
+    for (const setup of [
+      () => { overrides.maybeSingle = { nfse_issuers: null }; },
+      () => { overrides.maybeSingle = { nfse_issuers: { app_emission_start_date: null } }; },
+      () => {
+        overrides.maybeSingle = { nfse_issuers: { app_emission_start_date: '2026-12-01' } };
+        overrides.maybeSingleError = { nfse_issuers: { message: 'boom' } };
+      },
+    ]) {
+      delete overrides.maybeSingle;
+      delete overrides.maybeSingleError;
+      responses.financial_transactions = txs();
+      responses.nfse_documents = [];
+      setup();
+      const result = await nfseDocumentsService.getUnlinkedPaymentsByPatient('p');
+      expect(result.map((r) => r.transaction_id)).toEqual(['treat']);
+    }
   });
 });

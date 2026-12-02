@@ -353,15 +353,16 @@ BEGIN
     RAISE EXCEPTION 'FALHA: reserva em despesa — esperado "não é receita", veio %', COALESCE(v_err, 'sucesso');
   END IF;
 
-  -- crédito do paciente: o depósito não recebe nota (mesma exclusão da lista "sem NFS-e")
-  v_err := NULL;
-  BEGIN
-    PERFORM public.nfse_reserve_dps(v_issuer, 'test', v_ft_credit, v_city, v_doc_type, v_doc, '1', current_date);
-  EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
-  END;
-  IF v_err IS NULL OR v_err NOT LIKE 'NFSE_PATIENT_CREDIT%' THEN
-    RAISE EXCEPTION 'FALHA credito: esperado NFSE_PATIENT_CREDIT, veio %', COALESCE(v_err, 'sucesso');
+  -- crédito do paciente: desde a Task 7c (20261202_nfse_credit_deposit.sql)
+  -- o depósito a partir do corte RECEBE nota (antes: NFSE_PATIENT_CREDIT).
+  -- Reserva um número; a conferência de sequência abaixo desconta este +1.
+  SELECT * INTO v_r2 FROM public.nfse_reserve_dps(v_issuer, 'test', v_ft_credit, v_city, v_doc_type, v_doc, '1',
+                                                  current_date);
+  IF v_r2.created IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'FALHA credito: depósito de crédito depois do corte deveria reservar (Task 7c), veio %',
+      row_to_json(v_r2);
   END IF;
+  v_seq_before := v_seq_before + 1;
 
   -- pagamento sem data: o corte não pode decidir → recusa
   IF (SELECT attnotnull FROM pg_attribute
@@ -384,7 +385,7 @@ BEGIN
   SELECT last_number INTO v_seq_after FROM public.nfse_dps_sequences
   WHERE document_type = v_doc_type AND document = v_doc AND environment = 'test' AND series = '00001';
   IF v_seq_after <> v_seq_before THEN
-    RAISE EXCEPTION 'FALHA corte/crédito/sem data: reservas recusadas consumiram número (% → %)', v_seq_before, v_seq_after;
+    RAISE EXCEPTION 'FALHA corte/sem data: reservas recusadas consumiram número (% → %)', v_seq_before, v_seq_after;
   END IF;
 
   -- ----------------------------------------------------------
