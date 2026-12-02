@@ -62,17 +62,47 @@ export function isNfseActiveNoteError(e: unknown): boolean {
   return errorText(e).trim().startsWith(NFSE_ACTIVE_NOTE_CODE);
 }
 
-/** Converte o erro do banco (PostgREST) em NfseActiveNoteError; outros erros passam como estão. */
+export const DELETE_INCOMPLETE_MESSAGE =
+  'Exclusão não concluída: você não tem permissão para excluir estes pagamentos (ou eles foram alterados por outra pessoa). Nada foi excluído.';
+export const ORTHO_NOT_CHANGED_MESSAGE =
+  'Você não tem permissão para alterar o caso ortodôntico. Escolha "Manter o caso" ou peça a um administrador. Nada foi excluído.';
+export const BUDGET_NOT_IN_TRASH_MESSAGE =
+  'Mova o orçamento para a lixeira antes de excluí-lo definitivamente. Nada foi excluído.';
+
+/** Exclusão recusada pelo servidor por inteiro (nada foi alterado), com o motivo em português. */
+export class PaymentDeleteRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PaymentDeleteRefusedError';
+  }
+}
+
+// Códigos levantados por delete_income_group / hard_delete_budget (20261202_nfse_fase2_delete_group.sql)
+const REFUSAL_CODES: Array<[string, string]> = [
+  ['NFSE_DELETE_INCOMPLETE', DELETE_INCOMPLETE_MESSAGE],
+  ['ORTHO_CASE_NOT_CHANGED', ORTHO_NOT_CHANGED_MESSAGE],
+  ['BUDGET_NOT_IN_TRASH', BUDGET_NOT_IN_TRASH_MESSAGE],
+];
+
+/**
+ * Converte o erro do banco (PostgREST): NFSE_ACTIVE_NOTE → NfseActiveNoteError; recusas das funções de
+ * exclusão → PaymentDeleteRefusedError; outros erros passam como estão.
+ */
 export function toNfseDeleteError(e: unknown, message?: string): unknown {
   if (e instanceof NfseActiveNoteError) return message ? new NfseActiveNoteError(message, e.blocking) : e;
   if (isNfseActiveNoteError(e)) return new NfseActiveNoteError(message ?? GENERIC_BLOCK_MESSAGE);
+  const text = errorText(e).trim();
+  const refusal = REFUSAL_CODES.find(([code]) => text.startsWith(code));
+  if (refusal) return new PaymentDeleteRefusedError(refusal[1]);
   return e;
 }
 
-/** Texto para toast/alerta: mensagem da nota ativa, senão o texto padrão do fluxo. */
+/** Texto para toast/alerta: nota ativa ou recusa do servidor, senão o texto padrão do fluxo. */
 export function nfseDeleteErrorMessage(e: unknown, fallback: string): string {
-  if (e instanceof NfseActiveNoteError) return e.message;
+  if (e instanceof NfseActiveNoteError || e instanceof PaymentDeleteRefusedError) return e.message;
   if (isNfseActiveNoteError(e)) return GENERIC_BLOCK_MESSAGE;
+  const mapped = toNfseDeleteError(e);
+  if (mapped instanceof PaymentDeleteRefusedError) return mapped.message;
   return fallback;
 }
 

@@ -56,6 +56,7 @@ vi.mock('@/services/clinicContext', () => ({
 
 import {
   checkPaymentsNfse, isNfseActiveNoteError, NfseActiveNoteError, nfseDeleteErrorMessage, NFSE_PATIENT_DELETE_MESSAGE,
+  PaymentDeleteRefusedError, DELETE_INCOMPLETE_MESSAGE,
 } from '@/services/nfsePaymentGuard';
 import { financialService } from '@/services/financial';
 import { budgetsService } from '@/services/budgets';
@@ -178,6 +179,23 @@ describe('erro do banco NFSE_ACTIVE_NOTE', () => {
     await expect(financialService.deleteRecurrence('r1')).rejects.toBeInstanceOf(NfseActiveNoteError);
     await expect(financialService.deleteTransaction('t1')).rejects.toBeInstanceOf(NfseActiveNoteError);
     expect(writes.filter((w) => w.table === 'financial_transactions')).toHaveLength(2);
+  });
+
+  it('sem permissão (RLS apagou 0 linhas) → servidor recusa tudo e a tela explica; nada parcial no front', async () => {
+    rpcResult.error = { message: 'NFSE_DELETE_INCOMPLETE: 0 de 3 pagamentos excluídos (sem permissão?); nada foi alterado' };
+    const p = financialService.deleteIncomeAndRevertBudget('t1', 'pause');
+    await expect(p).rejects.toBeInstanceOf(PaymentDeleteRefusedError);
+    await expect(p).rejects.toThrow(DELETE_INCOMPLETE_MESSAGE);
+    await expect(budgetsService.hardDelete('b1')).rejects.toThrow(DELETE_INCOMPLETE_MESSAGE);
+    expect(writes).toEqual([]);
+    expect(nfseDeleteErrorMessage(rpcResult.error, 'Erro ao excluir receita')).toBe(DELETE_INCOMPLETE_MESSAGE);
+  });
+
+  it('caso orto sem permissão e orçamento fora da lixeira viram mensagens próprias', async () => {
+    rpcResult.error = { message: 'ORTHO_CASE_NOT_CHANGED: sem permissão para alterar o caso ortodôntico; nada foi alterado' };
+    await expect(financialService.deleteIncomeAndRevertBudget('t1', 'delete')).rejects.toThrow(/Manter o caso/);
+    rpcResult.error = { message: 'BUDGET_NOT_IN_TRASH: mova o orçamento para a lixeira antes de excluir definitivamente' };
+    await expect(budgetsService.hardDelete('b1')).rejects.toThrow(/lixeira/);
   });
 
   it('exclusão de paciente barrada → mensagem dos 5 anos', async () => {

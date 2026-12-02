@@ -15,16 +15,18 @@
 --    apagava é apagado.
 --
 -- 2) hard_delete_budget(p_budget_id)
---    "Excluir definitivamente" na lixeira de orçamentos: marcações "emitida
---    fora do sistema" do orçamento, receitas do orçamento, itens e o
---    orçamento, numa transação (antes o front ignorava o erro da exclusão das
---    receitas e seguia, deixando pagamento órfão). As marcações saem ANTES das
---    receitas para o resultado ser o mesmo de antes: com o trigger do item 3,
---    apagar a receita primeiro tiraria o budget_id da marcação por pagamento e
---    ela escaparia da exclusão.
+--    "Excluir definitivamente" na lixeira de orçamentos (só orçamento já na
+--    lixeira — BUDGET_NOT_IN_TRASH): receitas, itens e o orçamento, numa
+--    transação (antes o front ignorava o erro da exclusão das receitas e
+--    seguia, deixando pagamento órfão). Marcações "emitida fora do sistema"
+--    NÃO são apagadas (decisão do usuário, 02/12: registram nota real emitida
+--    no portal): ficam sem orçamento/dente, como no R10, e não casam com nada.
 --
 --    Ambas: SECURITY INVOKER (a RLS de quem chama vale), search_path vazio,
---    sem EXECUTE para PUBLIC/anon.
+--    sem EXECUTE para PUBLIC/anon. A RLS que nega DELETE/UPDATE afeta 0
+--    linhas SEM erro (ft_delete é só admin/manager): cada passo confere o
+--    número de linhas e, se faltar alguma, NFSE_DELETE_INCOMPLETE desfaz tudo.
+--    O orçamento é travado (FOR UPDATE) antes de ler/regravar notes.
 --
 -- 3) R10 — trigger BEFORE DELETE em financial_transactions
 --    A FK nfse_documents.financial_transaction_id é ON DELETE SET NULL: sem
@@ -105,12 +107,25 @@ DECLARE
   v_index numeric;
   v_ids uuid[];
   v_deleted int;
+  v_rows int;
 BEGIN
   IF p_ortho_action IS NULL OR p_ortho_action NOT IN ('delete', 'pause', 'keep') THEN
     RAISE EXCEPTION 'delete_income_group: ação de ortodontia inválida';
   END IF;
 
-  -- 1. a receita (RLS de quem chama)
+  -- 0. trava o(s) orçamento(s) antes de ler notes/recebíveis: duas exclusões
+  --    no mesmo orçamento (grupos diferentes) não sobrescrevem a reversão uma
+  --    da outra
+  PERFORM 1 FROM public.budgets b
+  WHERE b.id IN (
+    SELECT ft.related_entity_id FROM public.financial_transactions ft WHERE ft.id = p_transaction_id
+    UNION
+    SELECT r.budget_id FROM public.payment_receivables r WHERE r.financial_transaction_id = p_transaction_id
+  )
+  ORDER BY b.id
+  FOR UPDATE;
+
+  -- 1. a receita (RLS de quem chama; relida depois da trava)
   SELECT ft.id, ft.clinic_id, ft.description, ft.related_entity_id, ft.patient_id,
          ft.tooth_index, ft.payment_method
     INTO v_ft
@@ -135,6 +150,10 @@ BEGIN
     UPDATE public.payment_receivables
        SET status = 'pending', confirmed_at = NULL, confirmed_by = NULL, financial_transaction_id = NULL
      WHERE id = v_rec.id;
+    GET DIAGNOSTICS v_rows = ROW_COUNT;
+    IF v_rows <> 1 THEN
+      RAISE EXCEPTION 'NFSE_DELETE_INCOMPLETE: recebível não revertido (sem permissão?); nada foi alterado';
+    END IF;
 
     -- receivablesService._syncBudgetToothStatus
     SELECT b.notes INTO v_notes FROM public.budgets b WHERE b.id = v_rec.budget_id;
@@ -198,8 +217,9 @@ BEGIN
         -- calculateBudgetStatus
         SELECT CASE
                  WHEN count(*) = 0 THEN 'pending'
-                 WHEN bool_and(e.t ->> 'status' IN ('paid', 'completed')) THEN 'completed'
-                 WHEN bool_or(e.t ->> 'status' IN ('approved', 'paid', 'completed', 'partially_paid')) THEN 'approved'
+                 -- status ausente/nulo = não pago (JS: every(...) é falso)
+                 WHEN bool_and(COALESCE(e.t ->> 'status' IN ('paid', 'completed'), false)) THEN 'completed'
+                 WHEN bool_or(COALESCE(e.t ->> 'status' IN ('approved', 'paid', 'completed', 'partially_paid'), false)) THEN 'approved'
                  ELSE 'pending'
                END
           INTO v_status
@@ -209,6 +229,10 @@ BEGIN
            SET notes = (v_parsed || jsonb_build_object('teeth', v_teeth))::text,
                status = v_status
          WHERE id = v_rec.budget_id;
+        GET DIAGNOSTICS v_rows = ROW_COUNT;
+        IF v_rows <> 1 THEN
+          RAISE EXCEPTION 'NFSE_DELETE_INCOMPLETE: orçamento não atualizado (sem permissão?); nada foi alterado';
+        END IF;
       END IF;
     END IF;
 
@@ -259,8 +283,8 @@ BEGIN
 
         IF v_changed AND NOT v_abort THEN
           SELECT CASE
-                   WHEN bool_and(e.t ->> 'status' IN ('paid', 'completed')) THEN 'completed'
-                   WHEN bool_or(e.t ->> 'status' IN ('approved', 'paid', 'completed')) THEN 'approved'
+                   WHEN bool_and(COALESCE(e.t ->> 'status' IN ('paid', 'completed'), false)) THEN 'completed'
+                   WHEN bool_or(COALESCE(e.t ->> 'status' IN ('approved', 'paid', 'completed'), false)) THEN 'approved'
                    ELSE 'pending'
                  END
             INTO v_status
@@ -270,6 +294,10 @@ BEGIN
              SET notes = jsonb_set(v_parsed, '{teeth}', v_new_teeth)::text,
                  status = v_status
            WHERE id = v_ft.related_entity_id;
+          GET DIAGNOSTICS v_rows = ROW_COUNT;
+          IF v_rows <> 1 THEN
+            RAISE EXCEPTION 'NFSE_DELETE_INCOMPLETE: orçamento não atualizado (sem permissão?); nada foi alterado';
+          END IF;
         END IF;
       END IF;
     END IF;
@@ -287,6 +315,12 @@ BEGIN
         DELETE FROM public.orthodontic_cases WHERE id = v_ortho_id;
       ELSE
         UPDATE public.orthodontic_cases SET status = 'paused' WHERE id = v_ortho_id;
+      END IF;
+      GET DIAGNOSTICS v_rows = ROW_COUNT;
+      IF v_rows <> 1 THEN
+        -- RLS de orthodontic_cases (update/delete: role admin|dentist) negou:
+        -- antes o front seguia sem mexer no caso; agora recusa e nada muda
+        RAISE EXCEPTION 'ORTHO_CASE_NOT_CHANGED: sem permissão para alterar o caso ortodôntico; nada foi alterado';
       END IF;
     END IF;
   END IF;
@@ -329,10 +363,15 @@ BEGIN
     END IF;
   END IF;
 
-  -- trigger NFSE_ACTIVE_NOTE em qualquer parcela desfaz tudo acima
+  -- trigger NFSE_ACTIVE_NOTE em qualquer parcela desfaz tudo acima; a RLS
+  -- (ft_delete: só admin/manager) apaga 0 linhas SEM erro — conferido aqui
   DELETE FROM public.financial_transactions
   WHERE id = ANY (v_ids) AND clinic_id = v_ft.clinic_id;
   GET DIAGNOSTICS v_deleted = ROW_COUNT;
+  IF v_deleted <> cardinality(v_ids) THEN
+    RAISE EXCEPTION 'NFSE_DELETE_INCOMPLETE: % de % pagamentos excluídos (sem permissão?); nada foi alterado',
+      v_deleted, cardinality(v_ids);
+  END IF;
   RETURN v_deleted;
 END;
 $$;
@@ -350,26 +389,57 @@ SECURITY INVOKER
 SET search_path = ''
 AS $$
 DECLARE
-  v_clinic uuid;
+  v_budget record;
+  v_expected int;
+  v_rows int;
   v_deleted int;
 BEGIN
-  SELECT b.clinic_id INTO v_clinic FROM public.budgets b WHERE b.id = p_budget_id;
+  -- trava o orçamento (exclusões de receita concorrentes esperam)
+  SELECT b.id, b.clinic_id, b.deleted_at INTO v_budget
+  FROM public.budgets b WHERE b.id = p_budget_id
+  FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'BUDGET_NOT_DELETED: orçamento não encontrado ou sem permissão';
   END IF;
+  -- só "excluir definitivamente" dentro da lixeira
+  IF v_budget.deleted_at IS NULL THEN
+    RAISE EXCEPTION 'BUDGET_NOT_IN_TRASH: mova o orçamento para a lixeira antes de excluir definitivamente';
+  END IF;
 
-  -- marcações "emitida fora do sistema" do orçamento (notas reais com XML/PDF ficam)
-  DELETE FROM public.nfse_documents
-  WHERE clinic_id = v_clinic AND budget_id = p_budget_id AND issued_externally = true;
+  -- I1 (decisão do usuário, 02/12): marcações "emitida fora do sistema" NÃO
+  -- são apagadas — registram nota real emitida no portal. Ficam como histórico
+  -- sem orçamento/dente (como o R10), sem casar com nenhum pagamento.
+  SELECT count(*) INTO v_expected FROM public.nfse_documents
+  WHERE budget_id = p_budget_id AND issued_externally = true;
+  UPDATE public.nfse_documents
+     SET budget_id = NULL, tooth_index = NULL
+   WHERE budget_id = p_budget_id AND issued_externally = true;
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  IF v_rows <> v_expected THEN
+    RAISE EXCEPTION 'NFSE_DELETE_INCOMPLETE: % de % marcações preservadas (sem permissão?); nada foi alterado',
+      v_rows, v_expected;
+  END IF;
 
-  -- receitas do orçamento (NFSE_ACTIVE_NOTE em qualquer uma desfaz tudo)
+  -- receitas do orçamento: NFSE_ACTIVE_NOTE em qualquer uma desfaz tudo; a RLS
+  -- (ft_delete: só admin/manager) apaga 0 linhas sem erro — conferido aqui
+  SELECT count(*) INTO v_expected FROM public.financial_transactions
+  WHERE clinic_id = v_budget.clinic_id AND type = 'income' AND related_entity_id = p_budget_id;
   DELETE FROM public.financial_transactions
-  WHERE clinic_id = v_clinic AND type = 'income' AND related_entity_id = p_budget_id;
+  WHERE clinic_id = v_budget.clinic_id AND type = 'income' AND related_entity_id = p_budget_id;
   GET DIAGNOSTICS v_deleted = ROW_COUNT;
+  IF v_deleted <> v_expected THEN
+    RAISE EXCEPTION 'NFSE_DELETE_INCOMPLETE: % de % receitas excluídas (sem permissão?); nada foi alterado',
+      v_deleted, v_expected;
+  END IF;
 
+  SELECT count(*) INTO v_expected FROM public.budget_items WHERE budget_id = p_budget_id;
   DELETE FROM public.budget_items WHERE budget_id = p_budget_id;
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  IF v_rows <> v_expected THEN
+    RAISE EXCEPTION 'NFSE_DELETE_INCOMPLETE: itens do orçamento não excluídos (sem permissão?); nada foi alterado';
+  END IF;
 
-  DELETE FROM public.budgets WHERE id = p_budget_id AND clinic_id = v_clinic;
+  DELETE FROM public.budgets WHERE id = p_budget_id AND clinic_id = v_budget.clinic_id;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'BUDGET_NOT_DELETED: orçamento não encontrado ou sem permissão';
   END IF;

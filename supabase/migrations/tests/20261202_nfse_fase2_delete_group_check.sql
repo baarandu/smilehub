@@ -49,6 +49,10 @@ DECLARE
   v_snap_after jsonb;
   v_chk_before jsonb;
   v_chk_after jsonb;
+  v_member uuid;
+  v_admin uuid;
+  v_fp_before text;
+  v_fp_after text;
   v_teeth constant text :=
     '{"teeth":[{"tooth":"990411","treatments":["Aparelho Ortodôntico"],"status":"paid","values":{"a":"30000"}},'
     '{"tooth":"990412","treatments":["Canal"],"status":"approved"}],"obs":"CHECK10"}';
@@ -104,7 +108,12 @@ BEGIN
     JOIN public.profiles pr ON pr.id = c.user_id
     WHERE c.clinic_id = b.clinic_id ORDER BY c.user_id LIMIT 1
   ) cu ON true
-  ORDER BY (EXISTS (SELECT 1 FROM public.nfse_issuers i WHERE i.clinic_id = b.clinic_id)) DESC, b.id
+  -- prefere clínica com membro admin/manager E membro sem esses papéis (item 7, RLS)
+  ORDER BY (EXISTS (SELECT 1 FROM public.clinic_users c2 WHERE c2.clinic_id = b.clinic_id
+                    AND NOT (c2.roles && ARRAY['admin','manager']))
+            AND EXISTS (SELECT 1 FROM public.clinic_users c3 WHERE c3.clinic_id = b.clinic_id
+                    AND c3.roles && ARRAY['admin','manager'])) DESC,
+           (EXISTS (SELECT 1 FROM public.nfse_issuers i WHERE i.clinic_id = b.clinic_id)) DESC, b.id
   LIMIT 1;
   IF v_clinic IS NULL THEN
     RAISE EXCEPTION 'FALHA interna do script: nenhuma clínica com membro e orçamento para as fixtures';
@@ -306,10 +315,11 @@ BEGIN
 
   -- ----------------------------------------------------------
   -- 4) hard_delete_budget: receita protegida → nada apagado;
-  --    livre → marcações, receitas, itens e orçamento apagados
+  --    livre → receitas, itens e orçamento apagados; marcações externas
+  --    PRESERVADAS sem orçamento/dente e nenhum outro pagamento muda (I1)
   -- ----------------------------------------------------------
-  INSERT INTO public.budgets (clinic_id, patient_id, treatment, notes, status)
-  VALUES (v_clinic, v_patient, 'CHECK10', v_teeth, 'approved') RETURNING id INTO v_b;
+  INSERT INTO public.budgets (clinic_id, patient_id, treatment, notes, status, deleted_at)
+  VALUES (v_clinic, v_patient, 'CHECK10', v_teeth, 'approved', now()) RETURNING id INTO v_b;
   INSERT INTO public.budget_items (budget_id, tooth) VALUES (v_b, '990411');
   INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id,
                                              related_entity_id, tooth_index)
@@ -339,12 +349,24 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM public.budgets WHERE id = v_b)
      OR NOT EXISTS (SELECT 1 FROM public.budget_items WHERE budget_id = v_b)
      OR (SELECT count(*) FROM public.financial_transactions WHERE related_entity_id = v_b) <> 2
-     OR NOT EXISTS (SELECT 1 FROM public.nfse_documents WHERE id = v_mark AND budget_id = v_b) THEN
-    RAISE EXCEPTION 'FALHA 4: exclusão do orçamento barrada mas algo foi apagado';
+     OR NOT EXISTS (SELECT 1 FROM public.nfse_documents WHERE id = v_mark AND budget_id = v_b AND tooth_index = 1) THEN
+    RAISE EXCEPTION 'FALHA 4: exclusão do orçamento barrada mas algo foi apagado/alterado';
   END IF;
 
+  -- orçamento fora da lixeira: recusado
   INSERT INTO public.budgets (clinic_id, patient_id, treatment, notes, status)
-  VALUES (v_clinic, v_patient, 'CHECK10', v_teeth, 'approved') RETURNING id INTO v_b;
+  VALUES (v_clinic, v_patient, 'CHECK10', v_teeth, 'approved') RETURNING id INTO v_b2;
+  v_err := NULL;
+  BEGIN
+    PERFORM public.hard_delete_budget(v_b2);
+  EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
+  END;
+  IF v_err IS NULL OR v_err NOT LIKE 'BUDGET_NOT_IN_TRASH%' OR NOT EXISTS (SELECT 1 FROM public.budgets WHERE id = v_b2) THEN
+    RAISE EXCEPTION 'FALHA 4: orçamento fora da lixeira — esperado BUDGET_NOT_IN_TRASH, veio %', COALESCE(v_err, 'sucesso');
+  END IF;
+
+  INSERT INTO public.budgets (clinic_id, patient_id, treatment, notes, status, deleted_at)
+  VALUES (v_clinic, v_patient, 'CHECK10', v_teeth, 'approved', now()) RETURNING id INTO v_b;
   INSERT INTO public.budget_items (budget_id, tooth) VALUES (v_b, '990411');
   INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id,
                                              related_entity_id, tooth_index)
@@ -354,22 +376,80 @@ BEGIN
                                              related_entity_id, tooth_index)
   VALUES (v_clinic, 'income', 'Tratamento', DATE '2021-03-11', 100, 'Canal - Dente 990413', v_patient, v_b, 2)
   RETURNING id INTO v_i2;
+  -- marcação antiga (orçamento + dente, com descrição "X - Dente N") e marcação por pagamento
   INSERT INTO public.nfse_documents (clinic_id, patient_id, budget_id, tooth_index, invoice_number, issue_date,
-                                     service_value, status, issued_externally)
-  VALUES (v_clinic, v_patient, v_b, 1, 'CHECK10-EXT-HB2', DATE '2021-03-10', 100, 'issued', true)
+                                     service_value, service_description, status, issued_externally)
+  VALUES (v_clinic, v_patient, v_b, 1, 'CHECK10-EXT-HB2', DATE '2021-03-10', 100, 'Canal - Dente 990412', 'issued', true)
   RETURNING id INTO v_mark;
-  -- marcação por pagamento: some junto, como antes (o front a apagava pelo budget_id)
   INSERT INTO public.nfse_documents (clinic_id, patient_id, financial_transaction_id, budget_id, tooth_index,
-                                     invoice_number, issue_date, service_value, status, issued_externally)
-  VALUES (v_clinic, v_patient, v_i2, v_b, 2, 'CHECK10-EXT-HB3', DATE '2021-03-11', 100, 'issued', true)
+                                     invoice_number, issue_date, service_value, service_description,
+                                     status, issued_externally)
+  VALUES (v_clinic, v_patient, v_i2, v_b, 2, 'CHECK10-EXT-HB3', DATE '2021-03-11', 100, 'Canal - Dente 990413',
+          'issued', true)
   RETURNING id INTO v_mark2;
+  -- outro orçamento do paciente com receitas "Dente 990412/990413" (o fallback por descrição casaria)
+  INSERT INTO public.budgets (clinic_id, patient_id, treatment, notes, status)
+  VALUES (v_clinic, v_patient, 'CHECK10', '{"teeth":[]}', 'approved') RETURNING id INTO v_b2;
+  INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id,
+                                             related_entity_id, tooth_index)
+  VALUES (v_clinic, 'income', 'Tratamento', DATE '2021-03-12', 30, 'Canal - Dente 990412', v_patient, v_b2, NULL),
+         (v_clinic, 'income', 'Tratamento', DATE '2021-03-13', 30, 'Canal - Dente 990413', v_patient, v_b2, 2),
+         (v_clinic, 'income', 'Tratamento', DATE '2021-03-14', 30, 'Canal - Dente 990412', v_patient, NULL, 1);
+
+  SELECT jsonb_object_agg(ft.id::text, jsonb_build_object(
+           'sem_nfse', EXISTS (SELECT 1 FROM public.get_payments_without_nfse(
+                                 v_clinic, extract(year FROM ft.date)::int, extract(month FROM ft.date)::int) w
+                               WHERE w.transaction_id = ft.id),
+           'bloqueios_producao', public.nfse_payment_blocks(ft.id, 'production'),
+           'bloqueios_teste', public.nfse_payment_blocks(ft.id, 'test')))
+    INTO v_snap_before
+  FROM public.financial_transactions ft
+  WHERE ft.clinic_id = v_clinic AND ft.patient_id = v_patient AND ft.id NOT IN (v_i1, v_i2) AND ft.date IS NOT NULL;
+  SELECT jsonb_object_agg(m.ym, public.get_accountant_checklist(v_clinic, m.y, m.mo) -> 'items' -> 'nfse' -> 'payments_without_nfse')
+    INTO v_chk_before
+  FROM (SELECT DISTINCT to_char(ft.date, 'YYYY-MM') AS ym, extract(year FROM ft.date)::int AS y,
+               extract(month FROM ft.date)::int AS mo
+        FROM public.financial_transactions ft
+        WHERE ft.clinic_id = v_clinic AND ft.patient_id = v_patient AND ft.date IS NOT NULL) m;
+
   v_rows := public.hard_delete_budget(v_b);
   IF v_rows <> 2
      OR EXISTS (SELECT 1 FROM public.budgets WHERE id = v_b)
      OR EXISTS (SELECT 1 FROM public.budget_items WHERE budget_id = v_b)
-     OR EXISTS (SELECT 1 FROM public.financial_transactions WHERE id IN (v_i1, v_i2))
-     OR EXISTS (SELECT 1 FROM public.nfse_documents WHERE id IN (v_mark, v_mark2)) THEN
+     OR EXISTS (SELECT 1 FROM public.financial_transactions WHERE id IN (v_i1, v_i2)) THEN
     RAISE EXCEPTION 'FALHA 4: exclusão livre do orçamento incompleta (receitas apagadas: %)', v_rows;
+  END IF;
+  IF (SELECT count(*) FROM public.nfse_documents
+      WHERE id IN (v_mark, v_mark2) AND financial_transaction_id IS NULL AND budget_id IS NULL
+        AND tooth_index IS NULL AND status = 'issued' AND issued_externally) <> 2 THEN
+    RAISE EXCEPTION 'FALHA 4: marcações externas do orçamento não foram preservadas sem orçamento/dente (I1)';
+  END IF;
+
+  SELECT jsonb_object_agg(ft.id::text, jsonb_build_object(
+           'sem_nfse', EXISTS (SELECT 1 FROM public.get_payments_without_nfse(
+                                 v_clinic, extract(year FROM ft.date)::int, extract(month FROM ft.date)::int) w
+                               WHERE w.transaction_id = ft.id),
+           'bloqueios_producao', public.nfse_payment_blocks(ft.id, 'production'),
+           'bloqueios_teste', public.nfse_payment_blocks(ft.id, 'test')))
+    INTO v_snap_after
+  FROM public.financial_transactions ft
+  WHERE ft.clinic_id = v_clinic AND ft.patient_id = v_patient AND ft.id NOT IN (v_i1, v_i2) AND ft.date IS NOT NULL;
+  SELECT jsonb_object_agg(m.ym, public.get_accountant_checklist(v_clinic, m.y, m.mo) -> 'items' -> 'nfse' -> 'payments_without_nfse')
+    INTO v_chk_after
+  FROM (SELECT DISTINCT to_char(ft.date, 'YYYY-MM') AS ym, extract(year FROM ft.date)::int AS y,
+               extract(month FROM ft.date)::int AS mo
+        FROM public.financial_transactions ft
+        WHERE ft.clinic_id = v_clinic AND ft.patient_id = v_patient AND ft.date IS NOT NULL) m;
+  IF v_snap_after IS DISTINCT FROM v_snap_before THEN
+    RAISE EXCEPTION 'FALHA 4: marcações preservadas mudaram a situação de outro pagamento: %',
+      (SELECT string_agg(b.key || ' ' || b.value::text || ' → ' || COALESCE(v_snap_after -> b.key, 'null'::jsonb)::text, '; ')
+       FROM jsonb_each(v_snap_before) b
+       WHERE (v_snap_after -> b.key) IS DISTINCT FROM b.value);
+  END IF;
+  -- as receitas apagadas estavam cobertas pelas próprias marcações (fora da
+  -- lista): a contagem do checklist não muda em mês nenhum
+  IF v_chk_after IS DISTINCT FROM v_chk_before THEN
+    RAISE EXCEPTION 'FALHA 4: checklist mudou (antes %, depois %)', v_chk_before, v_chk_after;
   END IF;
 
   v_err := NULL;
@@ -533,6 +613,135 @@ BEGIN
   END IF;
   IF v_chk_after IS DISTINCT FROM v_chk_before THEN
     RAISE EXCEPTION 'FALHA 6b: checklist mudou (antes %, depois %)', v_chk_before, v_chk_after;
+  END IF;
+
+  -- ----------------------------------------------------------
+  -- 7) RLS: membro sem DELETE em financial_transactions (ft_delete: só
+  --    admin/manager) → NFSE_DELETE_INCOMPLETE e NADA muda; admin consegue.
+  --    Roda como authenticated (SET LOCAL ROLE + request.jwt.claims). Só roda
+  --    se a clínica das fixtures tiver os dois tipos de membro.
+  -- ----------------------------------------------------------
+  SELECT cu.user_id INTO v_member FROM public.clinic_users cu
+  WHERE cu.clinic_id = v_clinic AND NOT public.user_has_any_role(cu.user_id, v_clinic, ARRAY['admin','manager'])
+  ORDER BY cu.user_id LIMIT 1;
+  SELECT cu.user_id INTO v_admin FROM public.clinic_users cu
+  WHERE cu.clinic_id = v_clinic AND public.user_has_any_role(cu.user_id, v_clinic, ARRAY['admin','manager'])
+  ORDER BY cu.user_id LIMIT 1;
+  IF v_member IS NULL OR v_admin IS NULL THEN
+    RAISE NOTICE 'item 7 (RLS) pulado: clínica sem membro admin/manager e não-admin';
+  ELSE
+    -- 7a) orçamento na lixeira com receitas, item e marcação externa
+    INSERT INTO public.budgets (clinic_id, patient_id, treatment, notes, status, deleted_at)
+    VALUES (v_clinic, v_patient, 'CHECK10', v_teeth, 'approved', now()) RETURNING id INTO v_b;
+    INSERT INTO public.budget_items (budget_id, tooth) VALUES (v_b, '990411');
+    INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id,
+                                               related_entity_id, tooth_index)
+    VALUES (v_clinic, 'income', 'Tratamento', DATE '2021-09-10', 100, 'Canal - Dente 990491', v_patient, v_b, 1),
+           (v_clinic, 'income', 'Tratamento', DATE '2021-09-11', 100, 'Canal - Dente 990492', v_patient, v_b, 2);
+    INSERT INTO public.nfse_documents (clinic_id, patient_id, budget_id, tooth_index, invoice_number, issue_date,
+                                       service_value, status, issued_externally)
+    VALUES (v_clinic, v_patient, v_b, 1, 'CHECK10-EXT-RLS', DATE '2021-09-10', 100, 'issued', true)
+    RETURNING id INTO v_mark;
+    SELECT md5(concat_ws('|',
+             (SELECT row(b.*)::text FROM public.budgets b WHERE b.id = v_b),
+             (SELECT string_agg(row(i.*)::text, ',' ORDER BY i.id) FROM public.budget_items i WHERE i.budget_id = v_b),
+             (SELECT string_agg(row(f.*)::text, ',' ORDER BY f.id) FROM public.financial_transactions f WHERE f.related_entity_id = v_b),
+             (SELECT row(n.*)::text FROM public.nfse_documents n WHERE n.id = v_mark)))
+      INTO v_fp_before;
+
+    PERFORM set_config('request.jwt.claim.sub', v_member::text, true);
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_member, 'role', 'authenticated')::text, true);
+    SET LOCAL ROLE authenticated;
+    v_err := NULL;
+    BEGIN
+      PERFORM public.hard_delete_budget(v_b);
+    EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
+    END;
+    RESET ROLE;
+    SELECT md5(concat_ws('|',
+             (SELECT row(b.*)::text FROM public.budgets b WHERE b.id = v_b),
+             (SELECT string_agg(row(i.*)::text, ',' ORDER BY i.id) FROM public.budget_items i WHERE i.budget_id = v_b),
+             (SELECT string_agg(row(f.*)::text, ',' ORDER BY f.id) FROM public.financial_transactions f WHERE f.related_entity_id = v_b),
+             (SELECT row(n.*)::text FROM public.nfse_documents n WHERE n.id = v_mark)))
+      INTO v_fp_after;
+    IF v_err IS NULL OR v_err NOT LIKE 'NFSE_DELETE_INCOMPLETE%' THEN
+      RAISE EXCEPTION 'FALHA 7a: membro sem DELETE em receitas — hard_delete_budget esperado NFSE_DELETE_INCOMPLETE, veio %',
+        COALESCE(v_err, 'sucesso');
+    END IF;
+    IF v_fp_after IS DISTINCT FROM v_fp_before THEN
+      RAISE EXCEPTION 'FALHA 7a: exclusão recusada mas orçamento/itens/receitas/marcação mudaram';
+    END IF;
+
+    -- 7b) grupo de 3 parcelas (orto) e parcela de pagamento dividido
+    INSERT INTO public.budgets (clinic_id, patient_id, treatment, notes, status)
+    VALUES (v_clinic, v_patient, 'CHECK10', v_teeth, 'approved') RETURNING id INTO v_b2;
+    INSERT INTO public.orthodontic_cases (clinic_id, patient_id, dentist_id, status, budget_id)
+    VALUES (v_clinic, v_patient, v_dentist, 'active', v_b2) RETURNING id INTO v_o;
+    INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id,
+                                               related_entity_id, tooth_index, payment_method)
+    SELECT v_clinic, 'income', 'Tratamento', DATE '2021-09-01' + g * 30, 100,
+           'Aparelho Ortodôntico (Crédito) - Dente 990411 (' || g || '/3)', v_patient, v_b2, 0, 'credit'
+    FROM generate_series(1, 3) g;
+    SELECT id INTO v_i2 FROM public.financial_transactions WHERE related_entity_id = v_b2 AND description LIKE '%(2/3)';
+    v_group := gen_random_uuid();
+    INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id,
+                                               related_entity_id, tooth_index, payment_method)
+    VALUES (v_clinic, 'income', 'Tratamento', DATE '2021-09-15', 100, 'Canal (PIX) - Dente 990412', v_patient, v_b2, 1, 'pix')
+    RETURNING id INTO v_i3;
+    INSERT INTO public.payment_receivables (clinic_id, patient_id, budget_id, split_group_id, split_index, amount,
+                                            payment_method, due_date, status, confirmed_at, financial_transaction_id,
+                                            tooth_index, tooth_description)
+    VALUES (v_clinic, v_patient, v_b2, v_group, 0, 100, 'pix', DATE '2021-09-15', 'confirmed', now(), v_i3, 1, 'CHECK10')
+    RETURNING id INTO v_r0;
+    SELECT md5(concat_ws('|',
+             (SELECT row(b.*)::text FROM public.budgets b WHERE b.id = v_b2),
+             (SELECT string_agg(row(f.*)::text, ',' ORDER BY f.id) FROM public.financial_transactions f WHERE f.related_entity_id = v_b2),
+             (SELECT row(o.*)::text FROM public.orthodontic_cases o WHERE o.id = v_o),
+             (SELECT row(r.*)::text FROM public.payment_receivables r WHERE r.id = v_r0)))
+      INTO v_fp_before;
+
+    SET LOCAL ROLE authenticated;
+    v_err := NULL;
+    BEGIN
+      PERFORM public.delete_income_group(v_i2, 'pause');
+    EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
+    END;
+    v_status := NULL;
+    BEGIN
+      PERFORM public.delete_income_group(v_i3, 'pause');
+    EXCEPTION WHEN OTHERS THEN v_status := SQLERRM;
+    END;
+    RESET ROLE;
+    SELECT md5(concat_ws('|',
+             (SELECT row(b.*)::text FROM public.budgets b WHERE b.id = v_b2),
+             (SELECT string_agg(row(f.*)::text, ',' ORDER BY f.id) FROM public.financial_transactions f WHERE f.related_entity_id = v_b2),
+             (SELECT row(o.*)::text FROM public.orthodontic_cases o WHERE o.id = v_o),
+             (SELECT row(r.*)::text FROM public.payment_receivables r WHERE r.id = v_r0)))
+      INTO v_fp_after;
+    IF v_err IS NULL OR (v_err NOT LIKE 'NFSE_DELETE_INCOMPLETE%' AND v_err NOT LIKE 'ORTHO_CASE_NOT_CHANGED%') THEN
+      RAISE EXCEPTION 'FALHA 7b: membro sem DELETE — grupo de parcelas esperado NFSE_DELETE_INCOMPLETE, veio %',
+        COALESCE(v_err, 'sucesso');
+    END IF;
+    IF v_status IS NULL OR v_status NOT LIKE 'NFSE_DELETE_INCOMPLETE%' THEN
+      RAISE EXCEPTION 'FALHA 7b: membro sem DELETE — parcela dividida esperado NFSE_DELETE_INCOMPLETE, veio %',
+        COALESCE(v_status, 'sucesso');
+    END IF;
+    IF v_fp_after IS DISTINCT FROM v_fp_before THEN
+      RAISE EXCEPTION 'FALHA 7b: exclusão recusada mas dente/recebível/caso orto/parcelas mudaram';
+    END IF;
+
+    -- 7c) admin consegue
+    PERFORM set_config('request.jwt.claim.sub', v_admin::text, true);
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_admin, 'role', 'authenticated')::text, true);
+    SET LOCAL ROLE authenticated;
+    v_rows := public.hard_delete_budget(v_b);
+    v_cnt := public.delete_income_group(v_i3, 'keep');
+    RESET ROLE;
+    IF v_rows <> 2 OR v_cnt <> 1 OR EXISTS (SELECT 1 FROM public.budgets WHERE id = v_b)
+       OR NOT EXISTS (SELECT 1 FROM public.nfse_documents WHERE id = v_mark AND budget_id IS NULL)
+       OR NOT EXISTS (SELECT 1 FROM public.payment_receivables WHERE id = v_r0 AND status = 'pending') THEN
+      RAISE EXCEPTION 'FALHA 7c: admin não conseguiu excluir (receitas %, parcela %)', v_rows, v_cnt;
+    END IF;
   END IF;
 END
 $check$;

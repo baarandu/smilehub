@@ -292,11 +292,13 @@ export const budgetsService = {
 
     // Exclusão DEFINITIVA (apaga de vez; dispara o CASCADE das parcelas).
     // Usada apenas pelo "excluir definitivamente" dentro da lixeira.
-    // Marcações "emitida fora do sistema" do orçamento, receitas, itens e o
-    // orçamento saem numa transação só no servidor (hard_delete_budget, migration
-    // 20261202_nfse_fase2_delete_group.sql): receita com nota do app ativa barra
-    // tudo — antes o erro da exclusão das receitas era ignorado e o orçamento
-    // sumia deixando pagamento órfão. Notas reais anexadas (com XML/PDF) ficam.
+    // Receitas, itens e o orçamento saem numa transação só no servidor
+    // (hard_delete_budget, migration 20261202_nfse_fase2_delete_group.sql):
+    // receita com nota do app ativa, ou sem permissão para excluir as receitas
+    // (só admin/gerente), barra tudo — antes o erro/0 linhas da exclusão das
+    // receitas era ignorado e o orçamento sumia deixando pagamento órfão.
+    // Marcações "emitida fora do sistema" e notas anexadas NÃO são apagadas
+    // (registram nota real emitida): ficam como histórico, sem orçamento.
     async hardDelete(id: string): Promise<void> {
         const { clinicId } = await getClinicContext();
 

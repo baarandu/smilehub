@@ -123,11 +123,13 @@ export function BudgetsTab({ patientId, patientName, onNavigateToPayments }: Bud
             if (impact.txCount > 0) {
                 parts.push(`${impact.txCount} receita(s) no Financeiro (R$ ${impact.txTotal.toFixed(2).replace('.', ',')})`);
             }
-            if (impact.nfseCount > 0) {
-                parts.push(`${impact.nfseCount} marcação(ões) de nota fiscal emitida`);
-            }
             if (parts.length > 0) {
                 impactMsg = ` ATENÇÃO: também serão apagadas ${parts.join(' e ')} deste orçamento.`;
+            }
+            // Marcações "emitida fora do sistema" não são apagadas: registram nota
+            // real emitida no portal (ficam como histórico, sem orçamento).
+            if (impact.nfseCount > 0) {
+                impactMsg += ` ${impact.nfseCount} marcação(ões) de nota fiscal emitida ficam guardadas como histórico.`;
             }
         } catch {
             // Sem o resumo de impacto, o aviso genérico abaixo ainda vale.

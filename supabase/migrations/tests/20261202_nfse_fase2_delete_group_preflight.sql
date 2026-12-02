@@ -10,6 +10,9 @@
 --     excluído (nenhuma é alterada agora);
 --   * marcacoes_por_pagamento_com_orcamento: dessas, quantas têm orçamento ou
 --     dente preenchido (as que virariam marcação ampla sem o R10);
+--   * marcacoes_em_orcamentos_na_lixeira: marcações externas de orçamentos
+--     na lixeira — "excluir definitivamente" passa a PRESERVÁ-las (sem
+--     orçamento/dente) em vez de apagá-las (decisão do usuário, I1);
 --   * pagamentos_com_nota_ativa_do_app: pagamentos que o trigger já impede de
 --     excluir (as funções novas também recusam o grupo/orçamento inteiro).
 -- ============================================================
@@ -24,6 +27,9 @@ SELECT
   (SELECT count(*) FROM public.nfse_documents
    WHERE issued_externally AND financial_transaction_id IS NOT NULL
      AND (budget_id IS NOT NULL OR tooth_index IS NOT NULL)) AS marcacoes_por_pagamento_com_orcamento,
+  (SELECT count(*) FROM public.nfse_documents n
+   JOIN public.budgets b ON b.id = n.budget_id
+   WHERE n.issued_externally AND b.deleted_at IS NOT NULL) AS marcacoes_em_orcamentos_na_lixeira,
   (SELECT count(DISTINCT financial_transaction_id) FROM public.nfse_documents
    WHERE issuer_id IS NOT NULL AND financial_transaction_id IS NOT NULL
      AND ((environment = 'production' AND status IN ('processing', 'pending_check', 'queued', 'issued'))
