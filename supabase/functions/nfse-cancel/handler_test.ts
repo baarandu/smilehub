@@ -487,3 +487,103 @@ Deno.test("logs de withdraw/confirm sem CPF, XML ou corpos", async () => {
   const r = await run(db, req({ token: "tok-admin", body: act("confirm_portal_cancel") }), undefined, fail("uncertain", 500, { codes: [{ code: "E1", message: "12345678901 <xml>" }] }));
   assertFalse(r.out.includes("12345678901") || r.out.includes("<xml"));
 });
+
+// ---- Fix round 1: pedido gravado antes do envio ----
+type Chain = { eq: () => Chain; select: () => Chain; then: (res: (v: unknown) => unknown) => Promise<unknown> };
+// Faz o UPDATE que grava status canceled falhar (erro) ou não acertar linha; os demais seguem normais.
+function breakCanceledUpdate(db: FakeSupabase, mode: "error" | "zero" | "zero_but_canceled") {
+  const orig = db.from.bind(db);
+  // deno-lint-ignore no-explicit-any
+  (db as any).from = (t: string) => {
+    // deno-lint-ignore no-explicit-any
+    const q = orig(t) as any;
+    const u = q.update.bind(q);
+    q.update = (patch: Record<string, unknown>) => {
+      if (t !== "nfse_documents" || patch.status !== "canceled") return u(patch);
+      if (mode === "zero_but_canceled") doc(db).status = "canceled";
+      const result = mode === "error" ? { data: null, error: { message: "boom" } } : { data: [], error: null };
+      const ch: Chain = { eq: () => ch, select: () => ch, then: (res) => Promise.resolve(result).then(res) };
+      return ch;
+    };
+    return q;
+  };
+}
+
+Deno.test("evento aceito mas update falha → 202, cancel_requested_at preenchido, status issued", async () => {
+  const db = await seed();
+  breakCanceledUpdate(db, "error");
+  const r = await run(db, req({ token: "tok-admin" }));
+  assertEquals(r.status, 202);
+  assertEquals(r.body.code, "cancel_unconfirmed");
+  assertEquals(doc(db).status, "issued");
+  assertEquals(doc(db).cancel_requested_at, NOW.toISOString());
+  assertEquals(r.seen.calls, 1);
+});
+
+Deno.test("evento aceito, update acerta 0 linhas e a nota não está canceled → 202, cancel_requested_at preenchido", async () => {
+  const db = await seed();
+  breakCanceledUpdate(db, "zero");
+  const r = await run(db, req({ token: "tok-admin" }));
+  assertEquals(r.status, 202);
+  assertEquals(doc(db).status, "issued");
+  assertEquals(doc(db).cancel_requested_at, NOW.toISOString());
+});
+
+Deno.test("evento aceito, update acerta 0 linhas mas outro processo já cancelou → 200 canceled", async () => {
+  const db = await seed();
+  breakCanceledUpdate(db, "zero_but_canceled");
+  const r = await run(db, req({ token: "tok-admin" }));
+  assertEquals(r.status, 200);
+  assertEquals(r.body, { document_id: DOC, status: "canceled" });
+});
+
+Deno.test("confirm_portal_cancel: update falha ou 0 linhas sem a nota canceled → 500, status issued", async () => {
+  for (const mode of ["error", "zero"] as const) {
+    const db = await seed();
+    breakCanceledUpdate(db, mode);
+    const r = await run(db, req({ token: "tok-admin", body: act("confirm_portal_cancel") }));
+    assertEquals(r.status, 500, mode);
+    assertEquals(doc(db).status, "issued");
+  }
+});
+
+Deno.test("confirm_portal_cancel: 0 linhas mas outro processo já cancelou → 200", async () => {
+  const db = await seed();
+  breakCanceledUpdate(db, "zero_but_canceled");
+  const r = await run(db, req({ token: "tok-admin", body: act("confirm_portal_cancel") }));
+  assertEquals(r.status, 200);
+});
+
+Deno.test("evento recusado (rejected/auth/client_config) → cancel_requested_at volta a NULL", async () => {
+  for (const res of [fail("rejected", 400, { codes: [{ code: "E0840", message: "x" }] }), fail("auth", 401)]) {
+    const db = await seed();
+    const r = await run(db, req({ token: "tok-admin" }), res);
+    assertEquals(r.status, 400);
+    assertEquals(doc(db).status, "issued");
+    assertEquals(doc(db).cancel_requested_at ?? null, null);
+    assertEquals(doc(db).cancel_justificativa ?? null, null);
+  }
+  const db = await seed();
+  await run(db, req({ token: "tok-admin" }), {
+    ok: false, status: 0, kind: "client_config", codes: [{ code: "CLIENT_CONFIG", message: "" }], meta: { httpStatus: 0, responseKeys: [] },
+  });
+  assertEquals(doc(db).cancel_requested_at ?? null, null);
+});
+
+Deno.test("recusa depois de tentativa incerta anterior preserva o pedido anterior", async () => {
+  const before = "2026-12-01T12:00:00.000Z";
+  const db = await seed({ cancel_requested_at: before, cancel_justificativa: "Primeira tentativa incerta" });
+  await run(db, req({ token: "tok-admin" }), fail("rejected", 400, { codes: [{ code: "E0840", message: "x" }] }));
+  assertEquals(doc(db).cancel_requested_at, before);
+  assertEquals(doc(db).cancel_justificativa, "Primeira tentativa incerta");
+});
+
+Deno.test("falha ao gravar cancel_requested_at antes do envio → 500 sem chamar o governo", async () => {
+  const db = await seed();
+  db.failOn = "nfse_documents:update";
+  const r = await run(db, req({ token: "tok-admin" }));
+  assertEquals(r.status, 500);
+  assertEquals(r.seen.calls, 0);
+  assertEquals(doc(db).status, "issued");
+  assertEquals(doc(db).cancel_requested_at ?? null, null);
+});

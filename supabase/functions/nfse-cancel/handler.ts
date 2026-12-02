@@ -191,7 +191,20 @@ async function handleGovernment(
   const auditAction = doc.environment === "production" ? "NFSE_CANCEL" : "NFSE_TEST_CANCEL";
 
   // Marca canceled só se a nota ainda estiver issued (corrida entre dois cancelamentos / com o job).
-  const markCanceled = async (reason: string | null, extra: Record<string, unknown> = {}): Promise<Response> => {
+  // soft: o governo JÁ confirmou e cancel_requested_at está gravado; se o banco falhar, responde 202 (o job
+  // reconcilia pelo GET do evento) em vez de 500.
+  const unconfirmed = (extra: Record<string, unknown> = {}) =>
+    json(202, {
+      code: "cancel_unconfirmed",
+      document_id: doc.id,
+      message: "Cancelamento em verificação — o governo não confirmou. Tente novamente mais tarde.",
+      ...extra,
+    });
+  const markCanceled = async (
+    reason: string | null,
+    extra: Record<string, unknown> = {},
+    soft = false,
+  ): Promise<Response> => {
     const { data: hit, error } = await supabase
       .from("nfse_documents")
       .update({ status: "canceled", canceled_at: clock().toISOString(), cancellation_reason: reason, ...extra })
@@ -200,12 +213,17 @@ async function handleGovernment(
       .select("id");
     if (error) {
       log.error("cancelamento confirmado no governo mas não no banco", { document_id: doc.id, stage: "cancel_update_failed" });
+      if (soft) return unconfirmed();
       throw new Error("cancel_update_failed");
     }
     if (!Array.isArray(hit) || hit.length === 0) {
       // Outro processo mexeu na nota: só é sucesso se ele a deixou cancelada.
       const { data: now, error: e2 } = await supabase.from("nfse_documents").select("status").eq("id", doc.id).maybeSingle();
-      if (e2 || now?.status !== "canceled") throw new Error("cancel_update_failed");
+      if (e2 || now?.status !== "canceled") {
+        log.error("cancelamento confirmado no governo mas não no banco", { document_id: doc.id, stage: "cancel_update_failed" });
+        if (soft) return unconfirmed();
+        throw new Error("cancel_update_failed");
+      }
     }
     return json(200, { document_id: doc.id, status: "canceled" });
   };
@@ -259,6 +277,28 @@ async function handleGovernment(
     throw new Error("build_failed");
   }
 
+  // O pedido é gravado ANTES do envio: se o governo confirmar e o banco falhar (ou a função cair), o job
+  // (nfse-recover) reconcilia pelo GET do evento. Falha ao gravar → nada é enviado.
+  const prevRequestedAt = doc.cancel_requested_at ?? null;
+  const prevJustificativa = doc.cancel_justificativa ?? null;
+  const { data: marked, error: preError } = await supabase
+    .from("nfse_documents")
+    .update({ cancel_requested_at: prevRequestedAt ?? clock().toISOString(), cancel_justificativa: justificativa })
+    .eq("id", doc.id)
+    .eq("status", "issued")
+    .select("id");
+  if (preError) throw new Error("cancel_request_update_failed");
+  if (!Array.isArray(marked) || marked.length === 0) return json(400, { code: "not_cancelable" });
+  // Recusa definitiva (nada será reconciliado): volta ao que havia antes (NULL numa nota sem tentativa anterior).
+  const clearRequest = async () => {
+    const { error } = await supabase
+      .from("nfse_documents")
+      .update({ cancel_requested_at: prevRequestedAt, cancel_justificativa: prevJustificativa })
+      .eq("id", doc.id)
+      .eq("status", "issued");
+    if (error) log.error("falha ao limpar pedido de cancelamento", { document_id: doc.id, stage: "cancel_request_clear_failed" });
+  };
+
   const client = deps.makeClient({ env: doc.environment, certPem: chainPem, keyPem });
   const r = await client.postEvento(doc.access_key, packed);
 
@@ -266,20 +306,23 @@ async function handleGovernment(
     // Falha LOCAL ao montar o mTLS: nada foi enviado; a nota continua como está.
     audit(auditAction, "client_config", r);
     log.error("falha no cancelamento", { stage: "client_config", document_id: doc.id });
+    await clearRequest();
     return json(500, { code: "client_config" });
   }
 
   if (r.ok) {
     audit(auditAction, "canceled", r);
-    return await markCanceled(justificativa);
+    return await markCanceled(justificativa, {}, true);
   }
 
   if (r.kind === "auth") {
     audit(auditAction, "certificate_rejected", r);
+    await clearRequest();
     return json(400, { code: "certificate_rejected", message: friendlyMessage("E1200") });
   }
   if (r.kind === "rejected") {
     audit(auditAction, "rejected", r);
+    await clearRequest();
     return json(400, {
       code: "cancel_rejected",
       codes: r.codes.map((x) => ({ code: x.code, message: displayMessage(x) })),
@@ -289,12 +332,6 @@ async function handleGovernment(
   // confirmação: continua issued, com o pedido registrado para o job reconciliar (GET do evento).
   // Texto do governo (se veio) só na auditoria, para diagnóstico; não muda a decisão.
   const govCode = r.codes.find((x) => !x.code.startsWith("HTTP_"));
-  const { error: markError } = await supabase
-    .from("nfse_documents")
-    .update({ cancel_requested_at: doc.cancel_requested_at ?? clock().toISOString(), cancel_justificativa: justificativa })
-    .eq("id", doc.id)
-    .eq("status", "issued");
-  if (markError) throw new Error("cancel_request_update_failed");
   log.audit(supabase, {
     action: auditAction,
     table_name: "nfse_documents",
@@ -309,11 +346,5 @@ async function handleGovernment(
       ...(govCode ? { gov_detail: displayMessage(govCode).slice(0, 300) } : {}),
     },
   });
-  const out: Record<string, unknown> = {
-    code: "cancel_unconfirmed",
-    document_id: doc.id,
-    message: "Cancelamento em verificação — o governo não confirmou. Tente novamente mais tarde.",
-  };
-  if (r.retryAfterSeconds !== undefined) out.retryAfterSeconds = r.retryAfterSeconds;
-  return json(202, out);
+  return unconfirmed(r.retryAfterSeconds !== undefined ? { retryAfterSeconds: r.retryAfterSeconds } : {});
 }
