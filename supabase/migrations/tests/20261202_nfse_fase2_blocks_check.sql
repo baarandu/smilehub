@@ -239,7 +239,7 @@ BEGIN
       (1, 'manual mesmo amb.',  v_ft_manual,        'external_note'),
       (1, 'antes do corte',     v_ft_before,        'before_cutoff'),
       (1, 'despesa',            v_ft_expense,       'not_income'),
-      -- crédito: desde a Task 7c (20261202_nfse_credit_deposit.sql) o depósito
+      -- crédito: desde a Task 7c (20261202_nfse_fase2_credit_deposit.sql) o depósito
       -- segue as regras de qualquer receita (antes: 'patient_credit')
       (1, 'credito',            v_ft_credit,        ''),
       (1, 'credito antigo',     v_ft_credit_before, 'before_cutoff'),

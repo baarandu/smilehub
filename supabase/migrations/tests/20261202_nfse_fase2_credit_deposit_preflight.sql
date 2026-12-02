@@ -1,5 +1,5 @@
 -- ============================================================
--- Preflight de 20261202_nfse_credit_deposit.sql (rodar no SQL Editor de prod
+-- Preflight de 20261202_nfse_fase2_credit_deposit.sql (rodar no SQL Editor de prod
 -- ANTES de aplicar a migration). Só lê; uma linha de resultado.
 --
 -- Mostra:
@@ -10,7 +10,7 @@
 --   * quantos depósitos ficam fora por estarem antes do corte ou sem corte
 --     (continuam fora: histórico não muda);
 --   * o md5 das 3 funções que a migration recria. Guarde: depois do
---     rollback (rollback/20261202_nfse_credit_deposit_down.sql) o md5 tem que
+--     rollback (rollback/20261202_nfse_fase2_credit_deposit_down.sql) o md5 tem que
 --     voltar a ser exatamente este.
 -- ============================================================
 

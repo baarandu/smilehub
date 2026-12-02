@@ -1,5 +1,5 @@
 -- ============================================================
--- Verificação de 20261202_nfse_credit_deposit.sql (rodar no SQL Editor de
+-- Verificação de 20261202_nfse_fase2_credit_deposit.sql (rodar no SQL Editor de
 -- prod DEPOIS de aplicar a migration).
 --
 -- Regra (Task 7c, decisão do usuário de 02/12/2026): depósito de 'Crédito do

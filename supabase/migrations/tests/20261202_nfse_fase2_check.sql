@@ -353,7 +353,7 @@ BEGIN
     RAISE EXCEPTION 'FALHA: reserva em despesa — esperado "não é receita", veio %', COALESCE(v_err, 'sucesso');
   END IF;
 
-  -- crédito do paciente: desde a Task 7c (20261202_nfse_credit_deposit.sql)
+  -- crédito do paciente: desde a Task 7c (20261202_nfse_fase2_credit_deposit.sql)
   -- o depósito a partir do corte RECEBE nota (antes: NFSE_PATIENT_CREDIT).
   -- Reserva um número; a conferência de sequência abaixo desconta este +1.
   SELECT * INTO v_r2 FROM public.nfse_reserve_dps(v_issuer, 'test', v_ft_credit, v_city, v_doc_type, v_doc, '1',

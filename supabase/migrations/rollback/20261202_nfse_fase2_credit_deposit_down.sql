@@ -1,5 +1,5 @@
 -- ============================================================
--- REVERSÃO de 20261202_nfse_credit_deposit.sql (rodar à mão no SQL Editor).
+-- REVERSÃO de 20261202_nfse_fase2_credit_deposit.sql (rodar à mão no SQL Editor).
 --
 -- Volta a regra de jul/2026: depósito de 'Crédito do Paciente' fora das
 -- pendências de nota e bloqueado na emissão ('patient_credit' /

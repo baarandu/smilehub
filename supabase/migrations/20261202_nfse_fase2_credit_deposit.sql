@@ -28,15 +28,31 @@
 --      nfse_reserve_dps chama esta função e não muda: o ramo
 --      NFSE_PATIENT_CREDIT dela fica sem uso (volta a valer no rollback).
 --
--- Antes: supabase/migrations/tests/20261202_nfse_credit_deposit_preflight.sql
--- Depois: supabase/migrations/tests/20261202_nfse_credit_deposit_check.sql
+-- Requer: 20261202_nfse_fase2.sql e 20261202_nfse_fase2_blocks.sql aplicadas antes
+-- (o nome desta migration ordena depois delas; se a dos bloqueios rodasse
+-- depois, ela recolocaria o bloqueio 'patient_credit'). A guarda abaixo
+-- aborta se nfse_payment_blocks ainda não existir.
+--
+-- Antes: supabase/migrations/tests/20261202_nfse_fase2_credit_deposit_preflight.sql
+-- Depois: supabase/migrations/tests/20261202_nfse_fase2_credit_deposit_check.sql
 --   (os checks da fase 2 e dos bloqueios continuam valendo, já com o caso
 --   de crédito atualizado).
--- Reversão: supabase/migrations/rollback/20261202_nfse_credit_deposit_down.sql
+-- Reversão: supabase/migrations/rollback/20261202_nfse_fase2_credit_deposit_down.sql
 -- Só leitura para os dados: nada é gravado ou apagado.
 -- ============================================================
 
 BEGIN;
+
+-- 0) Guarda de ordem: os bloqueios da fase 2 precisam existir (senão a
+--    migration dos bloqueios, aplicada depois, desfaria o item 3 abaixo)
+DO $guard$
+BEGIN
+  IF to_regprocedure('public.nfse_payment_blocks(uuid,text)') IS NULL
+     OR to_regprocedure('public.nfse_payment_blocks_for_issuer(uuid,uuid,text)') IS NULL THEN
+    RAISE EXCEPTION 'NFSE_MIGRATION_ORDER: aplique 20261202_nfse_fase2.sql e 20261202_nfse_fase2_blocks.sql antes de 20261202_nfse_fase2_credit_deposit.sql';
+  END IF;
+END
+$guard$;
 
 -- 1) get_payments_without_nfse — base: 20261201_nfse_issuers.sql (9.1)
 CREATE OR REPLACE FUNCTION public.get_payments_without_nfse(

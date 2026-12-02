@@ -6,7 +6,7 @@ export type NfseEnvironment = "test" | "production";
 
 export type Block =
   | "not_income"
-  // não sai mais do banco desde 20261202_nfse_credit_deposit.sql (Task 7c);
+  // não sai mais do banco desde 20261202_nfse_fase2_credit_deposit.sql (Task 7c);
   // fica para o caso de a migration ser revertida (rollback)
   | "patient_credit"
   | "payment_date_missing"
