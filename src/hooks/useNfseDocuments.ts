@@ -1,6 +1,8 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { nfseDocumentsService } from '@/services/nfseDocuments';
-import type { NfseUploadInput, NfseStatus, MarkExternalNfseInput } from '@/types/nfseDocument';
+import type {
+  NfseUploadInput, NfseStatus, MarkExternalNfseInput, NfseEmitInput, NfseCancelAppInput,
+} from '@/types/nfseDocument';
 
 export function useNfseByPatient(patientId: string | undefined) {
   return useQuery({
@@ -94,5 +96,67 @@ export function useUnmarkExternalNfse() {
       qc.invalidateQueries({ queryKey: ['nfse'] });
       qc.invalidateQueries({ queryKey: ['nfse-report-by-dentist'] });
     },
+  });
+}
+
+// ---- Emissão pelo app. A tela mostra a mensagem específica (nfseErrorMessage): sem toast global de erro. ----
+
+const invalidateNfse = (qc: ReturnType<typeof useQueryClient>) => {
+  qc.invalidateQueries({ queryKey: ['nfse'] });
+  qc.invalidateQueries({ queryKey: ['nfse-report-by-dentist'] });
+};
+
+export function useNfsePreview(financialTransactionId: string | null | undefined) {
+  return useQuery({
+    queryKey: ['nfse', 'preview', financialTransactionId],
+    queryFn: () => nfseDocumentsService.preview(financialTransactionId!),
+    enabled: !!financialTransactionId,
+    retry: false,
+    staleTime: 0,
+  });
+}
+
+export function useEmitNfse() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: NfseEmitInput) => nfseDocumentsService.emit(input),
+    onError: () => {},
+    onSettled: () => invalidateNfse(qc),
+  });
+}
+
+export function useRecoverNfse() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (documentId: string) => nfseDocumentsService.recover(documentId),
+    onError: () => {},
+    onSettled: () => invalidateNfse(qc),
+  });
+}
+
+export function useCancelAppNfse() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: NfseCancelAppInput) => nfseDocumentsService.cancelAppNote(input),
+    onError: () => {},
+    onSettled: () => invalidateNfse(qc),
+  });
+}
+
+export function useWithdrawNfse() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (documentId: string) => nfseDocumentsService.withdraw(documentId),
+    onError: () => {},
+    onSettled: () => invalidateNfse(qc),
+  });
+}
+
+export function useConfirmPortalCancelNfse() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (documentId: string) => nfseDocumentsService.confirmPortalCancel(documentId),
+    onError: () => {},
+    onSettled: () => invalidateNfse(qc),
   });
 }

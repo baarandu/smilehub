@@ -7,9 +7,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 type Call = { method: string; args: unknown[] };
 type Query = { table: string; calls: Call[] };
 
-const { queries, mockFrom, mockRpc, responses } = vi.hoisted(() => {
+const { queries, mockFrom, mockRpc, responses, overrides } = vi.hoisted(() => {
   const queries: Query[] = [];
   const responses: Record<string, unknown> = {};
+  // Resultados específicos por tabela para single/maybeSingle (padrão: null / {id:'new'}).
+  const overrides: { single?: Record<string, unknown>; maybeSingle?: Record<string, unknown> } = {};
 
   const mockFrom = (table: string) => {
     const query: Query = { table, calls: [] };
@@ -23,16 +25,17 @@ const { queries, mockFrom, mockRpc, responses } = vi.hoisted(() => {
       };
     for (const m of [
       'select', 'insert', 'update', 'delete', 'eq', 'neq', 'in', 'gte', 'lte',
-      'gt', 'lt', 'or', 'order', 'limit',
+      'gt', 'lt', 'or', 'order', 'limit', 'is',
     ]) {
       builder[m] = chain(m);
     }
     builder.maybeSingle = () => {
       query.calls.push({ method: 'maybeSingle', args: [] });
-      return Promise.resolve({ data: null, error: null });
+      return Promise.resolve({ data: overrides.maybeSingle?.[table] ?? null, error: null });
     };
     builder.single = () => {
       query.calls.push({ method: 'single', args: [] });
+      if (overrides.single && table in overrides.single) return Promise.resolve(overrides.single[table]);
       return Promise.resolve({ data: { id: 'new' }, error: null });
     };
     builder.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
@@ -41,14 +44,20 @@ const { queries, mockFrom, mockRpc, responses } = vi.hoisted(() => {
   };
 
   const mockRpc = () => Promise.resolve({ data: [], error: null });
-  return { queries, mockFrom, mockRpc, responses };
+  return { queries, mockFrom, mockRpc, responses, overrides };
 });
 
 vi.mock('@/lib/supabase', () => ({
   supabase: {
     from: mockFrom,
     rpc: mockRpc,
-    storage: { from: () => ({ download: () => Promise.resolve({ data: null, error: null }) }) },
+    storage: {
+      from: () => ({
+        download: () => Promise.resolve({ data: null, error: null }),
+        remove: () => Promise.resolve({ data: null, error: null }),
+        upload: () => Promise.resolve({ data: null, error: null }),
+      }),
+    },
   },
 }));
 
@@ -85,6 +94,8 @@ describe('nfseDocumentsService — só notas de produção', () => {
   beforeEach(() => {
     queries.length = 0;
     for (const k of Object.keys(responses)) delete responses[k];
+    delete overrides.single;
+    delete overrides.maybeSingle;
   });
 
   it('listByMonth filtra environment=production', async () => {
@@ -134,5 +145,85 @@ describe('nfseDocumentsService — só notas de produção', () => {
     } as any);
     expect(nfseReads()).toHaveLength(2);
     expectAllReadsFiltered();
+  });
+
+  const inStatuses = (q: Query) =>
+    q.calls.find((c) => c.method === 'in' && c.args[0] === 'status')?.args[1] as string[] | undefined;
+
+  it('existência (sem NFS-e) usa status issued/substituted em produção, não neq canceled', async () => {
+    responses.financial_transactions = [
+      { id: 'tx-1', date: '2026-11-10', amount: 100, patient_id: 'p', dentist_id: null, description: 'x' },
+    ];
+    responses.nfse_documents = [];
+    await nfseDocumentsService.getUnlinkedPaymentsByPatient('p');
+    const [q] = nfseReads();
+    expect(inStatuses(q)).toEqual(['issued', 'substituted']);
+    expect(filtersProduction(q)).toBe(true);
+    expect(q.calls.some((c) => c.method === 'neq')).toBe(false);
+  });
+
+  it('markIssuedExternally checa existência com issued/substituted em produção', async () => {
+    await nfseDocumentsService.markIssuedExternally({
+      patient_id: 'p', budget_id: '11111111-2222-3333-4444-555555555555', tooth_index: 0,
+      issue_date: '2026-11-10', service_value: 100, dentist_id: 'd',
+    } as any);
+    for (const q of nfseReads()) {
+      expect(inStatuses(q)).toEqual(['issued', 'substituted']);
+      expect(filtersProduction(q)).toBe(true);
+    }
+  });
+
+  it('listByMonth, listByPatient e o pacote mensal só pedem notas issued/canceled/substituted', async () => {
+    responses.nfse_documents = [];
+    await nfseDocumentsService.listByMonth(2026, 11);
+    await nfseDocumentsService.listByPatient('p');
+    await expect(nfseDocumentsService.downloadMonthlyBundle(2026, 11)).rejects.toThrow();
+    const reads = nfseReads();
+    expect(reads.length).toBeGreaterThanOrEqual(3);
+    for (const q of reads) expect(inStatuses(q)).toEqual(['issued', 'canceled', 'substituted']);
+  });
+
+  it('delete e updateStatus recusam nota do app (issuer_id preenchido) sem tocar no banco', async () => {
+    overrides.maybeSingle = { nfse_documents: { issuer_id: 'issuer-1' } };
+    await expect(nfseDocumentsService.delete('doc-1')).rejects.toThrow('emitidas pelo sistema');
+    await expect(nfseDocumentsService.updateStatus('doc-1', 'canceled')).rejects.toThrow('emitidas pelo sistema');
+    const writes = queries.filter((q) => q.calls.some((c) => ['update', 'delete'].includes(c.method)));
+    expect(writes).toHaveLength(0);
+  });
+
+  it('delete e updateStatus de nota manual filtram issuer_id IS NULL na própria escrita', async () => {
+    await nfseDocumentsService.delete('doc-1');
+    await nfseDocumentsService.updateStatus('doc-2', 'canceled');
+    const writes = queries.filter((q) => q.calls.some((c) => ['update', 'delete'].includes(c.method)));
+    expect(writes).toHaveLength(2);
+    for (const q of writes) {
+      expect(q.calls.some((c) => c.method === 'is' && c.args[0] === 'issuer_id' && c.args[1] === null)).toBe(true);
+    }
+  });
+
+  it('upload no pagamento que já tem nota ativa (23505 do índice) → mensagem com o número', async () => {
+    overrides.single = {
+      nfse_documents: {
+        data: null,
+        error: { code: '23505', message: 'duplicate key value violates unique constraint "nfse_documents_one_active_per_payment"' },
+      },
+    };
+    overrides.maybeSingle = { nfse_documents: { invoice_number: '123' } };
+    await expect(
+      nfseDocumentsService.create({
+        invoice_number: '999', issue_date: '2026-11-10', service_value: 100,
+        patient_id: 'p', financial_transaction_id: 'tx-1', dentist_id: 'd',
+      }),
+    ).rejects.toThrow('Este pagamento já tem uma nota ativa (nº 123) ou está em emissão.');
+  });
+
+  it('23505 de outro índice (número repetido) continua sendo o erro original', async () => {
+    const original = { code: '23505', message: 'duplicate key value violates unique constraint "nfse_documents_clinic_number_key"' };
+    overrides.single = { nfse_documents: { data: null, error: original } };
+    await expect(
+      nfseDocumentsService.create({
+        invoice_number: '999', issue_date: '2026-11-10', service_value: 100, patient_id: 'p', dentist_id: 'd',
+      }),
+    ).rejects.toBe(original);
   });
 });

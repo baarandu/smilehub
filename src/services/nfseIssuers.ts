@@ -20,7 +20,7 @@ export class NfseFunctionError extends Error {
   }
 }
 
-async function invokeNfse<T>(fn: string, body: FormData | Record<string, unknown>): Promise<{ data: T; status: number }> {
+export async function invokeNfse<T>(fn: string, body: FormData | Record<string, unknown>): Promise<{ data: T; status: number }> {
   const { data, error } = await supabase.functions.invoke(fn, { body: body as never });
   if (error) {
     let payload: NfseApiError = { code: 'internal_error' };
@@ -35,8 +35,59 @@ async function invokeNfse<T>(fn: string, body: FormData | Record<string, unknown
     }
     throw new NfseFunctionError(payload, status);
   }
-  // 202 (pending_check) chega aqui como sucesso
+  // functions.invoke trata todo 2xx como sucesso: um 202 (queued, pending_check, cancel_unconfirmed) chega
+  // aqui como `data`. Quem chama NUNCA deve ler isso como "feito": use os normalizadores abaixo (R8).
   return { data: data as T, status: 200 };
+}
+
+type Codes = { code: string; message: string }[];
+
+/** Resultado normalizado de emissão. `issued` só quando o corpo diz `issued`; qualquer outra coisa nunca é "emitida". */
+export type NfseEmitOutcome = 'issued' | 'queued' | 'pending_check' | 'processing' | 'rejected';
+export interface NfseEmitResult {
+  outcome: NfseEmitOutcome;
+  documentId: string;
+  accessKey?: string;
+  nextAttemptAt?: string;
+  codes?: Codes;
+  /** A nota do app já existia para este pagamento (nada novo foi enviado). */
+  existing?: boolean;
+}
+
+/** Resultado normalizado de cancelamento. `canceled` só com `status: 'canceled'` e sem `cancel_unconfirmed`. */
+export type NfseCancelOutcome = 'canceled' | 'unconfirmed';
+export interface NfseCancelResult {
+  outcome: NfseCancelOutcome;
+  documentId?: string;
+  retryAfterSeconds?: number;
+}
+
+export function normalizeEmit(data: unknown): NfseEmitResult {
+  const d = (data ?? {}) as Record<string, unknown>;
+  const status = typeof d.status === 'string' ? d.status : '';
+  const outcome: NfseEmitOutcome =
+    status === 'issued' || status === 'queued' || status === 'rejected' || status === 'processing'
+      ? status
+      // pending_check ou qualquer valor desconhecido: nunca "emitida"
+      : 'pending_check';
+  return {
+    outcome,
+    documentId: String(d.document_id ?? ''),
+    ...(typeof d.access_key === 'string' ? { accessKey: d.access_key } : {}),
+    ...(typeof d.next_attempt_at === 'string' ? { nextAttemptAt: d.next_attempt_at } : {}),
+    ...(Array.isArray(d.codes) ? { codes: d.codes as Codes } : {}),
+    ...(d.existing === true ? { existing: true } : {}),
+  };
+}
+
+export function normalizeCancel(data: unknown): NfseCancelResult {
+  const d = (data ?? {}) as Record<string, unknown>;
+  const confirmed = d.status === 'canceled' && d.code !== 'cancel_unconfirmed';
+  return {
+    outcome: confirmed ? 'canceled' : 'unconfirmed',
+    ...(typeof d.document_id === 'string' ? { documentId: d.document_id } : {}),
+    ...(typeof d.retryAfterSeconds === 'number' ? { retryAfterSeconds: d.retryAfterSeconds } : {}),
+  };
 }
 
 export const nfseIssuersService = {
@@ -94,13 +145,20 @@ export const nfseIssuersService = {
     return data;
   },
 
+  /** `convenio` só é true quando o servidor confirmou (corpo `convenio: true`). */
   async verify(issuerId: string): Promise<{ convenio: boolean; message?: string }> {
-    const { data } = await invokeNfse<{ convenio: boolean; message?: string }>('nfse-verify', { issuer_id: issuerId });
-    return data;
+    const { data } = await invokeNfse<{ convenio?: unknown; message?: string }>('nfse-verify', { issuer_id: issuerId });
+    return { convenio: data?.convenio === true, ...(data?.message ? { message: data.message } : {}) };
   },
 
-  async emitTest(input: NfseTestNoteInput): Promise<{ document_id: string; status: string; access_key?: string; codes?: { code: string; message: string }[] }> {
-    const { data } = await invokeNfse<{ document_id: string; status: string; access_key?: string; codes?: { code: string; message: string }[] }>('nfse-emit', {
+  /**
+   * Nota de teste. `outcome` é o resultado normalizado; `status` repete o outcome (nunca 'issued' sem
+   * confirmação do corpo) e `document_id`/`access_key`/`codes` seguem o formato antigo.
+   */
+  async emitTest(input: NfseTestNoteInput): Promise<{
+    document_id: string; status: NfseEmitOutcome; outcome: NfseEmitOutcome; access_key?: string; codes?: Codes;
+  }> {
+    const { data } = await invokeNfse<unknown>('nfse-emit', {
       issuer_id: input.issuerId,
       environment: 'test',
       taker: { cpf: input.takerCpf, name: input.takerName },
@@ -108,11 +166,26 @@ export const nfseIssuersService = {
       amount: input.amount,
       competence: input.competence,
     });
-    return data;
+    const r = normalizeEmit(data);
+    return {
+      document_id: r.documentId,
+      status: r.outcome,
+      outcome: r.outcome,
+      ...(r.accessKey ? { access_key: r.accessKey } : {}),
+      ...(r.codes ? { codes: r.codes } : {}),
+    };
   },
 
-  async cancelTest(documentId: string, justificativa: string): Promise<{ status: string }> {
-    const { data } = await invokeNfse<{ status: string }>('nfse-cancel', { document_id: documentId, justificativa });
-    return data;
+  /** `status`/`outcome`: 'canceled' só com confirmação; um 202 cancel_unconfirmed volta 'unconfirmed'. */
+  async cancelTest(documentId: string, justificativa: string): Promise<{
+    status: NfseCancelOutcome; outcome: NfseCancelOutcome; retryAfterSeconds?: number;
+  }> {
+    const { data } = await invokeNfse<unknown>('nfse-cancel', { document_id: documentId, justificativa });
+    const r = normalizeCancel(data);
+    return {
+      status: r.outcome,
+      outcome: r.outcome,
+      ...(r.retryAfterSeconds !== undefined ? { retryAfterSeconds: r.retryAfterSeconds } : {}),
+    };
   },
 };

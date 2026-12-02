@@ -1,4 +1,6 @@
-export type NfseStatus = 'issued' | 'canceled' | 'substituted';
+export type NfseStatus =
+  | 'issued' | 'canceled' | 'substituted'
+  | 'processing' | 'pending_check' | 'queued' | 'rejected' | 'withdrawn';
 
 export interface NfseDocument {
   id: string;
@@ -25,6 +27,19 @@ export interface NfseDocument {
   xml_url: string | null;
   pdf_url: string | null;
   issued_externally: boolean;
+
+  // Emissão pelo app (fase 2). Notas manuais/externas têm issuer_id nulo.
+  issuer_id: string | null;
+  environment: 'production' | 'test';
+  dps_id: string | null;
+  access_key: string | null;
+  taker_name: string | null;
+  rejection_code: string | null;
+  rejection_message: string | null;
+  last_attempt_at: string | null;
+  next_attempt_at: string | null;
+  queued_since: string | null;
+  cancel_requested_at: string | null;
 
   notes: string | null;
   created_by: string | null;
@@ -90,4 +105,43 @@ export interface NfseReportByDentist {
   note_count: number;
   total_service_value: number;
   notes: NfseReportNote[];
+}
+
+// ---- Emissão pelo app (edge functions nfse-emit / nfse-recover / nfse-cancel) ----
+
+export interface NfseTaker {
+  docType: 'cpf' | 'cnpj';
+  doc: string;
+  name: string;
+}
+
+export interface NfseEmitInput {
+  financial_transaction_id: string;
+  competence: string; // YYYY-MM-DD
+  /** Ignorada em teste (o servidor usa a descrição padrão do emissor). */
+  description?: string;
+  /** Obrigatório em teste; em produção substitui o tomador resolvido do pagamento. */
+  taker?: NfseTaker;
+}
+
+export interface NfsePreview {
+  environment: 'production' | 'test';
+  /** Códigos de bloqueio (external_note, before_cutoff, active_note, ...); o 1º é o que a reserva aplicaria. */
+  blocks: string[];
+  amount: number;
+  competence_default: string | null;
+  description_default: string;
+  taker: NfseTaker | null;
+  candidate: NfseTaker;
+  dest: { cpf: string; name: string } | null;
+  source: string | null;
+  problems: string[];
+  taker_required: boolean;
+  existing?: { document_id: string; status: string };
+}
+
+export interface NfseCancelAppInput {
+  documentId: string;
+  justificativa: string;
+  motivo?: '1' | '2' | '9';
 }

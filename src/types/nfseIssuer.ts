@@ -27,6 +27,7 @@ export interface NfseApiError {
   code: string;
   message?: string;
   retryAfterSeconds?: number;
+  retry_at?: string;
   codes?: { code: string; message: string }[];
 }
 

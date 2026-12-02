@@ -159,26 +159,31 @@ export const budgetsService = {
     async reindexItemRefs(budgetId: string, removedIndex: number): Promise<void> {
         const { clinicId } = await getClinicContext();
 
-        const shift = async (table: string, indexCol: string, budgetCol: string) => {
-            const { data, error } = await (supabase as any)
+        // manualOnly: notas emitidas pelo app (issuer_id preenchido) nunca são alteradas aqui.
+        const shift = async (table: string, indexCol: string, budgetCol: string, manualOnly = false) => {
+            let select = (supabase as any)
                 .from(table)
                 .select(`id, ${indexCol}`)
                 .eq('clinic_id', clinicId)
                 .eq(budgetCol, budgetId)
                 .gt(indexCol, removedIndex);
+            if (manualOnly) select = select.is('issuer_id', null);
+            const { data, error } = await select;
             if (error) throw error;
             for (const row of (data || [])) {
-                const { error: upError } = await (supabase as any)
+                let update = (supabase as any)
                     .from(table)
                     .update({ [indexCol]: row[indexCol] - 1 })
                     .eq('id', row.id);
+                if (manualOnly) update = update.is('issuer_id', null);
+                const { error: upError } = await update;
                 if (upError) throw upError;
             }
         };
 
         await shift('payment_receivables', 'tooth_index', 'budget_id');
         await shift('financial_transactions', 'tooth_index', 'related_entity_id');
-        await shift('nfse_documents', 'tooth_index', 'budget_id');
+        await shift('nfse_documents', 'tooth_index', 'budget_id', true);
         await shift('prosthesis_orders', 'budget_tooth_index', 'budget_id');
     },
 

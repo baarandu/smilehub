@@ -1,6 +1,14 @@
 import { supabase } from '@/lib/supabase';
 import { getClinicContext } from './clinicContext';
 import { buildCsv } from '@/utils/csv';
+import {
+  invokeNfse,
+  normalizeCancel,
+  normalizeEmit,
+  NfseFunctionError,
+  type NfseCancelResult,
+  type NfseEmitResult,
+} from './nfseIssuers';
 import type {
   NfseDocument,
   NfseDocumentWithRelations,
@@ -10,6 +18,9 @@ import type {
   PaymentWithoutNfse,
   NfseReportByDentist,
   NfseReportNote,
+  NfseEmitInput,
+  NfseCancelAppInput,
+  NfsePreview,
 } from '@/types/nfseDocument';
 
 const BUCKET = 'nfse-documents';
@@ -17,6 +28,23 @@ const BUCKET = 'nfse-documents';
 // Notas de teste (produção restrita, sem validade fiscal) ficam só na tela de
 // configuração do emissor. Todo leitor de nfse_documents aqui filtra produção.
 const PRODUCTION = 'production';
+
+// Mesma regra da lista "sem NFS-e" no SQL: só 'issued'/'substituted' em produção contam como "tem nota".
+const EXISTS_STATUSES = ['issued', 'substituted'];
+// Listagens e pacote mensal: notas sem resultado definitivo (processing, pending_check, queued, rejected,
+// withdrawn) ficam fora do ZIP e dos totais.
+const LISTED_STATUSES = ['issued', 'canceled', 'substituted'];
+// Índice "uma nota ativa por pagamento" (migration da fase 2).
+const ACTIVE_INDEX = 'nfse_documents_one_active_per_payment';
+const ACTIVE_STATUSES = ['processing', 'pending_check', 'queued', 'issued'];
+
+const APP_NOTE_LOCKED = 'Notas emitidas pelo sistema não podem ser alteradas ou excluídas por aqui.';
+
+async function assertNotAppNote(id: string): Promise<void> {
+  // nfse_documents ainda não está em types/database.ts
+  const { data } = await (supabase as any).from('nfse_documents').select('issuer_id').eq('id', id).maybeSingle();
+  if ((data as { issuer_id?: string | null } | null)?.issuer_id) throw new Error(APP_NOTE_LOCKED);
+}
 
 function buildStoragePath(clinicId: string, invoiceNumber: string, ext: 'xml' | 'pdf'): string {
   const safe = invoiceNumber.replace(/[^a-zA-Z0-9-_]/g, '_');
@@ -45,6 +73,28 @@ export function summarizeNfseDocs(docs: Array<{ status: string; service_value: n
     canceledCount: docs.filter((d) => d.status === 'canceled').length,
     totalIssued: issued.reduce((sum, d) => sum + Number(d.service_value), 0),
   };
+}
+
+function isActiveIndexViolation(error: { code?: string; message?: string; details?: string }): boolean {
+  return error.code === '23505' && `${error.message ?? ''} ${error.details ?? ''}`.includes(ACTIVE_INDEX);
+}
+
+async function activeNoteMessage(clinicId: string, transactionId: string | null): Promise<string> {
+  let number: string | null = null;
+  if (transactionId) {
+    const { data } = await (supabase as any)
+      .from('nfse_documents')
+      .select('invoice_number')
+      .eq('clinic_id', clinicId)
+      .eq('financial_transaction_id', transactionId)
+      .eq('environment', PRODUCTION)
+      .in('status', ACTIVE_STATUSES)
+      .maybeSingle();
+    number = (data as { invoice_number?: string | null } | null)?.invoice_number ?? null;
+  }
+  return number
+    ? `Este pagamento já tem uma nota ativa (nº ${number}) ou está em emissão.`
+    : 'Este pagamento já tem uma nota ativa ou está em emissão.';
 }
 
 export const nfseDocumentsService = {
@@ -127,7 +177,15 @@ export const nfseDocumentsService = {
       .select()
       .single();
 
-    if (error) throw error;
+    if (error) {
+      // Os arquivos já subiram; sem a nota eles ficariam órfãos no storage.
+      const uploaded = [xml_url, pdf_url].filter(Boolean) as string[];
+      if (uploaded.length > 0) await supabase.storage.from(BUCKET).remove(uploaded);
+      if (isActiveIndexViolation(error)) {
+        throw new Error(await activeNoteMessage(clinicId, input.financial_transaction_id ?? null));
+      }
+      throw error;
+    }
     return data as NfseDocument;
   },
 
@@ -137,6 +195,7 @@ export const nfseDocumentsService = {
       .select('*')
       .eq('patient_id', patientId)
       .eq('environment', PRODUCTION)
+      .in('status', LISTED_STATUSES)
       .order('issue_date', { ascending: false });
     if (error) throw error;
     return (data || []) as NfseDocument[];
@@ -164,6 +223,7 @@ export const nfseDocumentsService = {
       .select('*, patient:patients(name)')
       .eq('clinic_id', clinicId)
       .eq('environment', PRODUCTION)
+      .in('status', LISTED_STATUSES)
       .gte('issue_date', start)
       .lte('issue_date', end)
       .order('issue_date', { ascending: false });
@@ -234,7 +294,7 @@ export const nfseDocumentsService = {
       .eq('clinic_id', clinicId)
       .in('financial_transaction_id', txIds)
       .eq('environment', PRODUCTION)
-      .neq('status', 'canceled');
+      .in('status', EXISTS_STATUSES);
     const linkedSet = new Set((linkedNfse || []).map((n) => n.financial_transaction_id));
 
     return data
@@ -263,7 +323,8 @@ export const nfseDocumentsService = {
     if (status === 'substituted' && options?.substituted_by_id) {
       payload.substituted_by_id = options.substituted_by_id;
     }
-    const { error } = await supabase.from('nfse_documents').update(payload).eq('id', id);
+    await assertNotAppNote(id);
+    const { error } = await supabase.from('nfse_documents').update(payload).eq('id', id).is('issuer_id', null);
     if (error) throw error;
   },
 
@@ -278,7 +339,7 @@ export const nfseDocumentsService = {
       .eq('tooth_index', input.tooth_index)
       .eq('issued_externally', true)
       .eq('environment', PRODUCTION)
-      .neq('status', 'canceled')
+      .in('status', EXISTS_STATUSES)
       .maybeSingle();
     if (existingExternal) return existingExternal as NfseDocument;
 
@@ -290,7 +351,7 @@ export const nfseDocumentsService = {
       .eq('tooth_index', input.tooth_index)
       .eq('issued_externally', false)
       .eq('environment', PRODUCTION)
-      .neq('status', 'canceled')
+      .in('status', EXISTS_STATUSES)
       .maybeSingle();
     if (existingFull) {
       throw new Error('Este pagamento já possui nota fiscal anexada.');
@@ -353,6 +414,7 @@ export const nfseDocumentsService = {
   },
 
   async delete(id: string): Promise<void> {
+    await assertNotAppNote(id);
     const { data: existing } = await supabase
       .from('nfse_documents')
       .select('xml_url, pdf_url')
@@ -364,8 +426,64 @@ export const nfseDocumentsService = {
       await supabase.storage.from(BUCKET).remove(paths);
     }
 
-    const { error } = await supabase.from('nfse_documents').delete().eq('id', id);
+    const { error } = await supabase.from('nfse_documents').delete().eq('id', id).is('issuer_id', null);
     if (error) throw error;
+  },
+
+  // ---- Emissão pelo app. Todo 2xx é lido pelo CORPO (R8): 202 nunca vira "emitida"/"cancelada". ----
+
+  async preview(financialTransactionId: string): Promise<NfsePreview> {
+    const { data } = await invokeNfse<NfsePreview>('nfse-emit', {
+      mode: 'preview',
+      financial_transaction_id: financialTransactionId,
+    });
+    return data;
+  },
+
+  async emit(input: NfseEmitInput): Promise<NfseEmitResult> {
+    const { data } = await invokeNfse<unknown>('nfse-emit', {
+      mode: 'emit',
+      financial_transaction_id: input.financial_transaction_id,
+      competence: input.competence,
+      ...(input.description !== undefined ? { description: input.description } : {}),
+      ...(input.taker ? { taker: input.taker } : {}),
+    });
+    return normalizeEmit(data);
+  },
+
+  /** Verifica agora uma nota em verificação/fila. 409 not_due chega como NfseFunctionError (payload.retry_at). */
+  async recover(documentId: string): Promise<{ status: NfseStatus; stale: boolean }> {
+    const { data } = await invokeNfse<{ status: NfseStatus; stale?: boolean }>('nfse-recover', { document_id: documentId });
+    return { status: data.status, stale: data.stale === true };
+  },
+
+  async cancelAppNote(input: NfseCancelAppInput): Promise<NfseCancelResult> {
+    const { data } = await invokeNfse<unknown>('nfse-cancel', {
+      action: 'cancel',
+      document_id: input.documentId,
+      justificativa: input.justificativa,
+      ...(input.motivo ? { motivo: input.motivo } : {}),
+    });
+    return normalizeCancel(data);
+  },
+
+  /** Retira da fila uma nota `queued` (vira `withdrawn`). Qualquer outra resposta de sucesso é tratada como erro. */
+  async withdraw(documentId: string): Promise<{ outcome: 'withdrawn'; documentId: string }> {
+    const { data } = await invokeNfse<{ status?: string; document_id?: string }>('nfse-cancel', {
+      action: 'withdraw',
+      document_id: documentId,
+    });
+    if (data?.status !== 'withdrawn') throw new NfseFunctionError({ code: 'internal_error' });
+    return { outcome: 'withdrawn', documentId: data.document_id ?? documentId };
+  },
+
+  /** Registra no app um cancelamento feito no portal; o servidor confere no governo antes de marcar. */
+  async confirmPortalCancel(documentId: string): Promise<NfseCancelResult> {
+    const { data } = await invokeNfse<unknown>('nfse-cancel', {
+      action: 'confirm_portal_cancel',
+      document_id: documentId,
+    });
+    return normalizeCancel(data);
   },
 
   async getSignedUrl(path: string, expiresIn = 300): Promise<string> {
