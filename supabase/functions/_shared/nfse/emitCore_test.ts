@@ -187,3 +187,14 @@ Deno.test("logs do núcleo não contêm CPF do tomador nem DPS compactado", asyn
   const all = outs.join("\n");
   for (const s of ["12345678909", "H4sI", "<DPS", "Fulano"]) assertFalse(all.includes(s), s);
 });
+
+Deno.test("sendReservedDps em teste com dest_* preenchido → XML sem <dest>", async () => {
+  const { db, doc } = seed({ dest_document: "11144477735", dest_name: "Pedro Filho" });
+  const { c, calls } = client({ post: () => ({ ok: false, status: 503, kind: "unavailable", codes: [] }) });
+  await sendReservedDps(deps(db, c), ctx, doc, { checkFirst: false });
+  const xml = await unpackXml(calls.post[0]);
+  assertFalse(xml.includes("<dest>"));
+  assertFalse(xml.includes("11144477735"));
+  assertFalse(xml.includes("Pedro"));
+  assert(xml.includes("<indDest>0</indDest>"));
+});

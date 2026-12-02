@@ -94,7 +94,11 @@ export function dpsInputFromRow(issuer: IssuerRow, doc: DocRow, at: Date): DpsIn
     service: { nationalCode: issuer.service_code, description: doc.service_description },
     amount: Number(doc.service_value),
   };
-  if (doc.dest_document) input.dest = { cpf: doc.dest_document, name: doc.dest_name ?? "" };
+  // Em teste o grupo dest nunca sai (R2), mesmo com dest_* gravado na linha (vale para reenvios do job).
+  // Em produção, dest informado → DpsInputError em buildDpsXml (falha fechada até a virada do leiaute).
+  if (doc.dest_document && doc.environment !== "test") {
+    input.dest = { cpf: doc.dest_document, name: doc.dest_name ?? "" };
+  }
   return input;
 }
 

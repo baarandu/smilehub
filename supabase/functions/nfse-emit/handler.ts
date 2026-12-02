@@ -92,12 +92,23 @@ function parseTestNote(b: Record<string, unknown>): TestNoteBody | null {
 // ---------------------------------------------------------------------------------------------
 // emit (pagamento)
 // ---------------------------------------------------------------------------------------------
-type EmitBody = { ftId: string; description: string; competence: string; taker?: Taker };
+type EmitBody = { ftId: string; description: string | null; competence: string; taker?: Taker };
+
+/** Texto fixo da descrição quando o emissor não tem default_description. */
+export const FALLBACK_DESCRIPTION = "Serviços odontológicos";
+
+// R1: em teste a descrição nunca vem do pagamento nem do cliente (pode conter o nome do paciente).
+function testDescription(issuer: IssuerRow): string {
+  const d = sanitizeXmlText(String(issuer.default_description ?? ""));
+  return d.length >= 1 && d.length <= 2000 ? d : FALLBACK_DESCRIPTION;
+}
 
 // null = corpo inválido. O documento/nome do tomador são validados depois (problems → 400 com código).
+// description é opcional aqui (em teste é ignorada); a produção exige.
 function parseEmit(b: Record<string, unknown>): EmitBody | null {
-  const description = parseDescription(b.description);
-  if (!description || !isRealDate(b.competence)) return null;
+  const description = b.description === undefined || b.description === null ? null : parseDescription(b.description);
+  if (description === null && b.description !== undefined && b.description !== null) return null;
+  if (!isRealDate(b.competence)) return null;
   const out: EmitBody = { ftId: b.financial_transaction_id as string, description, competence: b.competence };
   if (b.taker !== undefined && b.taker !== null) {
     if (typeof b.taker !== "object") return null;
@@ -161,7 +172,9 @@ async function handlePreview(c: Ctx, ftId: string): Promise<Response> {
     throw e;
   }
   const { payment, patient, blocks, existing } = pe;
-  const description_default = sanitizeXmlText(String(issuer.default_description || payment.description || ""));
+  const description_default = environment === "test"
+    ? testDescription(issuer)
+    : sanitizeXmlText(String(issuer.default_description || payment.description || ""));
   const competence_default = payment.date ? String(payment.date).slice(0, 7) + "-01" : null;
   const out: Record<string, unknown> = {
     environment,
@@ -224,6 +237,9 @@ async function handleEmit(c: Ctx, body: EmitBody): Promise<Response> {
   if (certExpired(issuer, clock())) return json(400, { code: "expired" });
   // R1: em teste o tomador é SEMPRE digitado (nenhum dado de paciente na produção restrita).
   if (environment === "test" && !body.taker) return json(400, { code: "taker_override_required_in_test" });
+  // R1: em teste a descrição do body é IGNORADA (a tela pré-preenchia a do pagamento, com nome do paciente).
+  const description = environment === "test" ? testDescription(issuer) : body.description;
+  if (!description) return invalid();
 
   let pe;
   try {
@@ -312,7 +328,7 @@ async function handleEmit(c: Ctx, body: EmitBody): Promise<Response> {
   // R4: sem budget_id/tooth_index (a regra externa ampla bloquearia as parcelas irmãs).
   const patch = {
     service_value: serviceValue,
-    service_description: body.description,
+    service_description: description,
     taker_name: taker.name,
     taker_document: taker.doc,
     taker_document_type: taker.docType,
@@ -349,7 +365,7 @@ async function handleEmit(c: Ctx, body: EmitBody): Promise<Response> {
     taker_name: taker.name,
     dest_document: patch.dest_document,
     dest_name: patch.dest_name,
-    service_description: body.description,
+    service_description: description,
     service_value: serviceValue,
     attempt_count: 0,
     queued_since: null,

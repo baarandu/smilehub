@@ -829,7 +829,7 @@ Deno.test("nota do pagamento: competência, mês de referência, sem budget_id/t
   assertEquals(doc.financial_transaction_id, FT);
   assertEquals(doc.competence, "2026-11-01");
   assertEquals(doc.reference_month, "2026-11-01");
-  assertEquals(doc.service_description, "Restauração dente 11");
+  assertEquals(doc.service_description, "Serviços odontológicos"); // em teste: nunca a do body/pagamento
   assertEquals(doc.patient_id, PATIENT);
   assertFalse("budget_id" in doc);
   assertFalse("tooth_index" in doc);
@@ -902,4 +902,49 @@ Deno.test("logs não contêm CPF do tomador/pagador/paciente nem o DPS compactad
   for (const s of [PAYER_CPF, PATIENT_CPF, TYPED_CPF, "H4sI", "dpsXmlGZipB64", "<DPS", "Joana"]) {
     assertFalse(all.includes(s), s);
   }
+});
+
+Deno.test("preview em teste não usa a descrição do pagamento (que contém nome do paciente)", async () => {
+  for (const issuerExtra of [{}, { default_description: "Tratamento odontológico" }]) {
+    const db = await seedPay({ issuer: issuerExtra, ft: { description: "Manutenção ortodôntica - Maria da Silva" } });
+    const r = await call(db, PREVIEW, "tok-admin", fakeClient(ok));
+    assertEquals(r.status, 200);
+    assertFalse(String(r.body.description_default).includes("Maria"));
+    assertFalse(r.text.includes("Maria"));
+    assertEquals(
+      r.body.description_default,
+      "default_description" in issuerExtra ? "Tratamento odontológico" : "Serviços odontológicos",
+    );
+  }
+});
+
+Deno.test("emit em teste ignora description do body e usa a do emissor", async () => {
+  for (const [issuerExtra, expected] of [[{}, "Serviços odontológicos"], [{ default_description: "Tratamento odontológico" }, "Tratamento odontológico"]] as const) {
+    const db = await seedPay({ issuer: issuerExtra, ft: { description: "Manutenção ortodôntica - Maria da Silva" } });
+    const f = fakeClient(ok);
+    const r = await call(db, { ...EMIT, description: "Manutenção ortodôntica - Maria da Silva" }, "tok-admin", f);
+    assertEquals(r.status, 200);
+    const xml = await sentXml(f);
+    assertStringIncludes(xml, `<xDescServ>${expected}</xDescServ>`);
+    assertFalse(xml.includes("Maria"));
+    assertEquals(onlyDoc(db).service_description, expected);
+  }
+  // em teste a descrição do body nem é exigida
+  const db = await seedPay();
+  const { description: _d, ...noDesc } = EMIT;
+  assertEquals((await call(db, noDesc, "tok-admin", fakeClient(ok))).status, 200);
+});
+
+Deno.test("produção: description_default vem do pagamento; a editada no body é usada", async () => {
+  const db = await seedProd({ ft: { description: "Manutenção ortodôntica - Maria da Silva" } });
+  const p = await call(db, PREVIEW, "tok-admin", fakeClient(ok));
+  assertEquals(p.body.description_default, "Manutenção ortodôntica - Maria da Silva");
+  const f = fakeClient(ok);
+  const { taker: _t, ...noTaker } = EMIT;
+  await call(db, { ...noTaker, description: "Restauração\u0001 dente 11" }, "tok-admin", f);
+  assertStringIncludes(await sentXml(f), "<xDescServ>Restauração dente 11</xDescServ>");
+  assertEquals(onlyDoc(db).service_description, "Restauração dente 11");
+  const db2 = await seedProd();
+  const { description: _d, ...noDesc } = noTaker;
+  assertEquals((await call(db2, noDesc, "tok-admin", fakeClient(ok))).body, { code: "invalid_input" });
 });
