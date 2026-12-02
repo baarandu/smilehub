@@ -2347,6 +2347,8 @@ export type Database = {
           address_street: string | null
           address_uf: string | null
           address_zip: string | null
+          app_emission_start_date: string | null
+          approx_tax_rate: number | null
           cert_document: string | null
           cert_document_type: string | null
           cert_subject: string | null
@@ -2372,6 +2374,7 @@ export type Database = {
           person_kind: string
           production_approved_at: string | null
           production_approved_by: string | null
+          send_patient_as_dest: boolean
           service_code: string
           simples_anexo: string | null
           simples_apuracao: string | null
@@ -2387,6 +2390,8 @@ export type Database = {
           address_street?: string | null
           address_uf?: string | null
           address_zip?: string | null
+          app_emission_start_date?: string | null
+          approx_tax_rate?: number | null
           cert_document?: string | null
           cert_document_type?: string | null
           cert_subject?: string | null
@@ -2412,6 +2417,7 @@ export type Database = {
           person_kind: string
           production_approved_at?: string | null
           production_approved_by?: string | null
+          send_patient_as_dest?: boolean
           service_code?: string
           simples_anexo?: string | null
           simples_apuracao?: string | null
@@ -2427,6 +2433,8 @@ export type Database = {
           address_street?: string | null
           address_uf?: string | null
           address_zip?: string | null
+          app_emission_start_date?: string | null
+          approx_tax_rate?: number | null
           cert_document?: string | null
           cert_document_type?: string | null
           cert_subject?: string | null
@@ -2452,6 +2460,7 @@ export type Database = {
           person_kind?: string
           production_approved_at?: string | null
           production_approved_by?: string | null
+          send_patient_as_dest?: boolean
           service_code?: string
           simples_anexo?: string | null
           simples_apuracao?: string | null
@@ -2469,6 +2478,27 @@ export type Database = {
             referencedColumns: ["id"]
           },
         ]
+      }
+      nfse_runtime_flags: {
+        Row: {
+          enabled: boolean
+          key: string
+          updated_at: string
+          updated_by: string | null
+        }
+        Insert: {
+          enabled: boolean
+          key: string
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Update: {
+          enabled?: boolean
+          key?: string
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Relationships: []
       }
       patient_documents: {
         Row: {
@@ -3524,6 +3554,7 @@ export type Database = {
       nfse_reserve_dps: {
         Args: {
           p_city_ibge: string
+          p_competence?: string | null
           p_doc: string
           p_doc_type: string
           p_environment: string
@@ -3532,6 +3563,7 @@ export type Database = {
           p_series: string
         }
         Returns: {
+          created: boolean
           document_id: string
           dps_id: string
           dps_number: number
