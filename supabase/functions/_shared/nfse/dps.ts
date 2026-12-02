@@ -19,6 +19,8 @@ export type DpsInput = {
     doc: string;
     municipalRegistration?: string;
     simplesOption: "1" | "2" | "3"; // opSimpNac: 1 não optante, 2 MEI, 3 ME/EPP
+    // regApTribSN (só ME/EPP; obrigatório, E0166): 1 tudo pelo SN (padrão); 2 ISS por fora; 3 tudo por fora
+    simplesApuracao?: "1" | "2" | "3";
     specialRegime?: string; // regEspTrib, default "0" (nenhum); "5" = profissional autônomo
   };
   series: string; // até 5 dígitos
@@ -94,6 +96,7 @@ export function buildDpsXml(i: DpsInput): string {
   if (i.issuer.municipalRegistration) el(prest, "IM", i.issuer.municipalRegistration);
   const reg = el(prest, "regTrib");
   el(reg, "opSimpNac", i.issuer.simplesOption);
+  if (i.issuer.simplesOption === "3") el(reg, "regApTribSN", i.issuer.simplesApuracao ?? "1");
   el(reg, "regEspTrib", i.issuer.specialRegime ?? "0");
 
   const toma = el(inf, "toma");

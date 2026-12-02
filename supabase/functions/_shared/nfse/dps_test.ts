@@ -73,3 +73,15 @@ Deno.test("DPS de produção (tpAmb=1) segue o leiaute atual: sem finNFSe e vali
   const r = await validateXsd(xml, "dps");
   assertEquals(r.ok, true, r.stderr);
 });
+
+Deno.test("Simples ME/EPP (opSimpNac 3): regApTribSN entre opSimpNac e regEspTrib (padrão 1; E0166)", async () => {
+  for (const environment of ["test", "production"] as const) {
+    const xml = buildDpsXml({ ...SAMPLE, environment });
+    assert(/<opSimpNac>3<\/opSimpNac><regApTribSN>1<\/regApTribSN><regEspTrib>0<\/regEspTrib>/.test(xml));
+    assertEquals((await validateXsd(xml)).ok, true);
+  }
+  const x2 = buildDpsXml({ ...SAMPLE, issuer: { ...SAMPLE.issuer, simplesApuracao: "2" } });
+  assert(x2.includes("<regApTribSN>2</regApTribSN>"));
+  const naoOptante = buildDpsXml({ ...SAMPLE, issuer: { ...SAMPLE.issuer, simplesOption: "1" } });
+  assertEquals(naoOptante.includes("regApTribSN"), false);
+});
