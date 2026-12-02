@@ -457,3 +457,56 @@ Deno.test('relay: status != 200 que não é recusa do relé (500/502/504 da plat
     if (!r.ok) assertEquals(r.kind, 'uncertain');
   }
 });
+
+const CH = '5002704'.padEnd(50, '1');
+
+Deno.test('getNfse 200 devolve o XML e a chave; URL /nfse/{chave}', async () => {
+  const { calls, fetchImpl } = fake(() => json({ chaveAcesso: CH, nfseXmlGZipB64: 'GZ', tipoAmbiente: 2 }));
+  const r = await mk(fetchImpl).getNfse(CH);
+  assert(r.ok);
+  if (r.ok) {
+    assertEquals(r.data.nfseXmlGZipB64, 'GZ');
+    assertEquals(r.data.chaveAcesso, CH);
+  }
+  assertEquals(calls[0].url, `https://sefin.producaorestrita.nfse.gov.br/SefinNacional/nfse/${CH}`);
+  assertEquals(calls[0].init?.method, 'GET');
+});
+
+Deno.test('getCancelEvent: 200 registrado, 404 não registrado (não é erro), 500 incerto', async () => {
+  const a = fake(() => json({ chaveAcesso: CH }));
+  const r200 = await mk(a.fetchImpl).getCancelEvent(CH);
+  assert(r200.ok && r200.data.registered === true);
+  assert(a.calls[0].url.endsWith(`/nfse/${CH}/eventos/101101/1`));
+  assertEquals(a.calls[0].init?.method, 'GET');
+
+  const b = fake(() => json({ dataHoraProcessamento: 'x', tipoAmbiente: 2, versaoAplicativo: 'v' }, 404));
+  const r404 = await mk(b.fetchImpl).getCancelEvent(CH);
+  assert(r404.ok && r404.status === 404 && r404.data.registered === false);
+
+  const c = fake(() => json({}, 500));
+  const r500 = await mk(c.fetchImpl).getCancelEvent(CH);
+  assert(!r500.ok && r500.kind === 'uncertain');
+});
+
+Deno.test('getCancelEvent: outras falhas continuam falhas (403 auth, 400 rejected)', async () => {
+  const a = await mk(fake(() => json({}, 403)).fetchImpl).getCancelEvent(CH);
+  assert(!a.ok && a.kind === 'auth');
+  const b = await mk(fake(() => json({ erro: [{ codigo: 'E1', descricao: 'x' }] }, 400)).fetchImpl).getCancelEvent(CH);
+  assert(!b.ok && b.kind === 'rejected');
+});
+
+Deno.test('getCancelEvent e getNfse passam pelo relé quando configurado', async () => {
+  const a = fake(() => relayOk(404, JSON.stringify({ tipoAmbiente: 2 })));
+  const r = await mkRelay(a.fetchImpl).getCancelEvent(CH);
+  assert(r.ok && r.data.registered === false);
+  assertEquals(a.calls[0].url, RELAY.url);
+  const sent = JSON.parse(String(a.calls[0].init?.body));
+  assertEquals(sent.method, 'GET');
+  assert(String(sent.url).endsWith(`/nfse/${CH}/eventos/101101/1`));
+
+  const b = fake(() => relayOk(200, JSON.stringify({ chaveAcesso: CH, nfseXmlGZipB64: 'GZ' })));
+  const n = await mkRelay(b.fetchImpl).getNfse(CH);
+  assert(n.ok && n.data.nfseXmlGZipB64 === 'GZ');
+  assertEquals(b.calls[0].url, RELAY.url);
+  assert(String(JSON.parse(String(b.calls[0].init?.body)).url).endsWith(`/nfse/${CH}`));
+});

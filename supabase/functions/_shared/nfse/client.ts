@@ -17,6 +17,9 @@ const PATHS = {
   nfse: () => '/nfse',
   dps: (id: string) => `/dps/${encodeURIComponent(id)}`,
   eventos: (chave: string) => `/nfse/${encodeURIComponent(chave)}/eventos`,
+  nfseByChave: (chave: string) => `/nfse/${encodeURIComponent(chave)}`,
+  // 101101 = cancelamento, sequência 1. 404 = nada registrado (confirmado em 01-02/12/2026).
+  cancelEvent: (chave: string) => `/nfse/${encodeURIComponent(chave)}/eventos/101101/1`,
 };
 const BODY_DPS = 'dpsXmlGZipB64';
 const BODY_EVENTO = 'pedidoRegistroEventoXmlGZipB64';
@@ -76,6 +79,9 @@ export type NfseClient = {
   headDps(dpsId: string): Promise<ApiResult<{ exists: boolean }>>;
   getDps(dpsId: string): Promise<ApiResult<{ chaveAcesso: string }>>;
   postEvento(chave: string, gzipB64: string): Promise<ApiResult<unknown>>;
+  getNfse(chave: string): Promise<ApiResult<{ nfseXmlGZipB64?: string; chaveAcesso?: string }>>;
+  /** 200 -> registered:true; 404 -> ok:true, registered:false (não é erro). */
+  getCancelEvent(chave: string): Promise<ApiResult<{ registered: boolean }>>;
 };
 
 export type NfseClientOpts = {
@@ -303,5 +309,12 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
     },
     getDps: (id) => request('GET', PATHS.dps(id), undefined, (_s, p) => obj(p) as { chaveAcesso: string }),
     postEvento: (chave, gz) => request('POST', PATHS.eventos(chave), { [BODY_EVENTO]: gz }, (_s, p) => p),
+    getNfse: (chave) => request('GET', PATHS.nfseByChave(chave), undefined, (_s, p) => obj(p) as { nfseXmlGZipB64?: string; chaveAcesso?: string }),
+    getCancelEvent: async (chave) => {
+      const r = await request('GET', PATHS.cancelEvent(chave), undefined, () => ({ registered: true }));
+      // O 404 genérico vira 'rejected'; aqui significa "evento não registrado" (como headDps).
+      if (!r.ok && r.status === 404) return { ok: true, status: 404, data: { registered: false }, meta: r.meta };
+      return r;
+    },
   };
 }
