@@ -734,6 +734,7 @@ export const nfseDocumentsService = {
       competence: input.competence,
       ...(input.description !== undefined ? { description: input.description } : {}),
       ...(input.taker ? { taker: input.taker } : {}),
+      ...(input.confirm_legacy_mark ? { confirm_legacy_mark: true } : {}),
     });
     return normalizeEmit(data);
   },

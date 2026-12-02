@@ -586,8 +586,10 @@ Deno.test("preview com nota ativa: existing com document_id e status; bloqueio a
   assertEquals(r.body.existing, { document_id: e.body.document_id, status: "queued" });
 });
 
-Deno.test("marcação externa por orçamento+dente → 400 external_note, nenhuma linha nova", async () => {
-  const db = await seedPay();
+// Regra antiga (R12): a marcação por orçamento+dente cobre o pagamento anterior ao corte.
+// Revisão final (I3): o teste ignora o corte, mas a marcação externa continua bloqueando.
+Deno.test("teste: marcação externa continua bloqueando (orçamento+dente, antes do corte) → 400 external_note, nenhuma linha nova", async () => {
+  const db = await seedPay({ issuer: { app_emission_start_date: "2026-12-01" } });
   db.tables.nfse_documents.push({
     id: crypto.randomUUID(), clinic_id: CLINIC, budget_id: BUDGET, tooth_index: 3, status: "issued",
     environment: "production", issued_externally: true, invoice_number: "EXT-1",
@@ -603,16 +605,104 @@ Deno.test("marcação externa por orçamento+dente → 400 external_note, nenhum
   assertEquals(f.posts.length, 0);
 });
 
-Deno.test("pagamento antes do corte → 400 before_cutoff; sem data de corte → 400 cutoff_not_set", async () => {
+Deno.test("produção: pagamento antes do corte → 400 before_cutoff; sem data de corte → 400 cutoff_not_set", async () => {
   for (const [cut, code] of [["2026-12-01", "before_cutoff"], [null, "cutoff_not_set"]] as const) {
-    const db = await seedPay({ issuer: { app_emission_start_date: cut } });
+    const db = await seedProd({ issuer: { app_emission_start_date: cut } });
     const f = fakeClient(ok);
+    const p = await call(db, PREVIEW, "tok-admin", f);
+    assertEquals(p.body.environment, "production");
+    assertEquals(p.body.blocks, [code]);
     const r = await call(db, EMIT, "tok-admin", f);
     assertEquals(r.status, 400);
     assertEquals(r.body, { code });
     assertEquals(reserves(db).length, 0);
     assertEquals(db.tables.nfse_documents.length, 0);
   }
+});
+
+// Revisão final (I3, decisão de 02/12/2026): em teste a data de corte não vale.
+Deno.test("teste: pagamento antes do corte/sem corte → prévia sem bloqueio e emite; produção continua recusando", async () => {
+  for (const cut of ["2026-12-01", null]) {
+    const db = await seedPay({ issuer: { app_emission_start_date: cut } });
+    const f = fakeClient(ok);
+    const p = await call(db, PREVIEW, "tok-admin", f);
+    assertEquals(p.body.environment, "test");
+    assertEquals(p.body.blocks, []);
+    const r = await call(db, EMIT, "tok-admin", f);
+    assertEquals(r.status, 200, String(cut));
+    assertEquals(r.body.status, "issued");
+    assertEquals(reserves(db).length, 1);
+    assertEquals(reserves(db)[0].args.p_environment, "test");
+    assertEquals(f.posts.length, 1);
+    // a exceção do teste não vaza: o mesmo pagamento em produção continua recusado
+    const prod = await seedProd({ issuer: { app_emission_start_date: cut } });
+    const fp = fakeClient(ok);
+    const rp = await call(prod, EMIT, "tok-admin", fp);
+    assertEquals(rp.status, 400);
+    assertEquals(rp.body, { code: cut ? "before_cutoff" : "cutoff_not_set" });
+    assertEquals(reserves(prod).length, 0);
+    assertEquals(fp.posts.length, 0);
+  }
+});
+
+// Revisão final (I2): parcela do corte em diante num dente com marcação antiga (sem pagamento):
+// aviso legacy_tooth_mark e confirmação explícita obrigatória (spec §10b).
+const LEGACY_MARK = {
+  clinic_id: CLINIC, budget_id: BUDGET, tooth_index: 3, status: "issued",
+  environment: "production", issued_externally: true, invoice_number: "EXT-OLD", financial_transaction_id: null,
+};
+
+Deno.test("marcação antiga no dente + pagamento depois do corte → prévia sem bloqueio, com aviso legacy_tooth_mark", async () => {
+  const db = await seedPay();
+  db.tables.nfse_documents.push({ id: crypto.randomUUID(), ...LEGACY_MARK });
+  const p = await call(db, PREVIEW, "tok-admin", fakeClient(ok));
+  assertEquals(p.status, 200);
+  assertEquals(p.body.blocks, []);
+  assertEquals(p.body.warnings, ["legacy_tooth_mark"]);
+  // sem marcação: sem aviso
+  const clean = await seedPay();
+  const q = await call(clean, PREVIEW, "tok-admin", fakeClient(ok));
+  assertEquals(q.body.warnings, []);
+});
+
+Deno.test("emit sem confirm_legacy_mark com aviso → 409 legacy_mark_confirmation_required e nada reservado", async () => {
+  for (const confirm of [undefined, false]) {
+    const db = await seedPay();
+    db.tables.nfse_documents.push({ id: crypto.randomUUID(), ...LEGACY_MARK });
+    const f = fakeClient(ok);
+    const body = confirm === undefined ? EMIT : { ...EMIT, confirm_legacy_mark: confirm };
+    const r = await call(db, body, "tok-admin", f);
+    assertEquals(r.status, 409);
+    assertEquals(r.body, { code: "legacy_mark_confirmation_required" });
+    assertEquals(reserves(db).length, 0);
+    assertEquals(f.posts.length, 0);
+    assertEquals(db.tables.nfse_documents.length, 1); // só a marcação antiga
+  }
+});
+
+Deno.test("emit com confirm_legacy_mark: true → segue e emite; confirmação fica na auditoria", async () => {
+  const db = await seedPay();
+  db.tables.nfse_documents.push({ id: crypto.randomUUID(), ...LEGACY_MARK });
+  const f = fakeClient(ok);
+  const r = await call(db, { ...EMIT, confirm_legacy_mark: true }, "tok-admin", f);
+  assertEquals(r.status, 200);
+  assertEquals(r.body.status, "issued");
+  assertEquals(reserves(db).length, 1);
+  assertEquals(f.posts.length, 1);
+  const a = db.tables.audit_logs.find((x) => x.action === "NFSE_EMIT")!;
+  assertEquals((a.new_data as Record<string, unknown>).legacy_mark_confirmed, true);
+});
+
+Deno.test("confirm_legacy_mark sem aviso é inofensivo; não-booleano → 400 invalid_input", async () => {
+  const db = await seedPay();
+  const f = fakeClient(ok);
+  const r = await call(db, { ...EMIT, confirm_legacy_mark: true }, "tok-admin", f);
+  assertEquals(r.status, 200);
+  const bad = await seedPay();
+  const b = await call(bad, { ...EMIT, confirm_legacy_mark: "sim" }, "tok-admin", fakeClient(ok));
+  assertEquals(b.status, 400);
+  assertEquals(b.body, { code: "invalid_input" });
+  assertEquals(reserves(bad).length, 0);
 });
 
 Deno.test("despesa → 400 not_income, nada reservado", async () => {
@@ -673,9 +763,9 @@ Deno.test("depósito de crédito do paciente a partir do corte → prévia sem b
   assertEquals(f.posts.length, 1);
 });
 
-Deno.test("depósito de crédito do paciente antes do corte → 400 before_cutoff, nada reservado", async () => {
+Deno.test("produção: depósito de crédito do paciente antes do corte → 400 before_cutoff, nada reservado", async () => {
   const ft = { category: "Crédito do Paciente", related_entity_id: null, tooth_index: null };
-  const db = await seedPay({ ft, issuer: { app_emission_start_date: "2026-12-01" } });
+  const db = await seedProd({ ft, issuer: { app_emission_start_date: "2026-12-01" } });
   const r = await call(db, EMIT, "tok-admin", fakeClient(ok));
   assertEquals(r.status, 400);
   assertEquals(r.body, { code: "before_cutoff" });

@@ -8,6 +8,10 @@
 -- Receitas de R$ 0 voltam à lista/checklist e deixam de ter o bloqueio
 -- invalid_amount no SQL (o nfse-emit continua recusando valor zero).
 -- Mesmas permissões e search_path. Nada é gravado ou apagado.
+-- Revisão final: as funções de aviso (nfse_payment_warnings e
+-- nfse_payment_warnings_for_issuer) são removidas; o corte volta a valer em
+-- teste (texto de antes do núcleo). Faça o deploy do nfse-emit da versão
+-- anterior junto (o atual chama nfse_payment_warnings).
 -- Conferir: o md5 das funções tem que voltar ao mostrado pelo preflight.
 -- ============================================================
 
@@ -603,5 +607,9 @@ REVOKE ALL ON FUNCTION public.nfse_reserve_dps(uuid, text, uuid, text, text, tex
   FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.nfse_reserve_dps(uuid, text, uuid, text, text, text, text, date)
   TO service_role;
+
+-- Revisão final (I2): avisos da emissão por pagamento
+DROP FUNCTION IF EXISTS public.nfse_payment_warnings(uuid);
+DROP FUNCTION IF EXISTS public.nfse_payment_warnings_for_issuer(uuid, uuid);
 
 COMMIT;

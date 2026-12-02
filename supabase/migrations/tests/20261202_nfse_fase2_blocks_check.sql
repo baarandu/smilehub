@@ -226,6 +226,10 @@ BEGIN
   -- ----------------------------------------------------------
   -- Prévia × reserva, caso a caso
   -- fase 1: emissor com corte em 2020-01-01; fase 2: corte NULL
+  -- env: os bloqueios do corte só valem em PRODUÇÃO desde a revisão final
+  -- (I3, decisão de 02/12/2026; em teste o corte não vale). Esses casos rodam
+  -- com prévia de produção e reserva em produção simulada num subbloco
+  -- desfeito; vale logo depois desta migration ou depois de todas.
   -- ----------------------------------------------------------
   SELECT COALESCE((SELECT last_number FROM public.nfse_dps_sequences
                    WHERE document_type = v_doc_type AND document = v_doc
@@ -233,25 +237,25 @@ BEGIN
 
   FOR v_case IN
     SELECT * FROM (VALUES
-      (1, 'livre',              v_ft_free,          ''),
-      (1, 'idempotente',        v_ft_idem,          'active_note'),
-      (1, 'externa dente',      v_ft_ext_tooth,     'external_note'),
-      (1, 'externa pagamento',  v_ft_ext_ft,        'external_note'),
-      (1, 'externa descricao',  v_ft_ext_desc,      'external_note'),
-      (1, 'manual mesmo amb.',  v_ft_manual,        'external_note'),
-      (1, 'antes do corte',     v_ft_before,        'before_cutoff'),
-      (1, 'despesa',            v_ft_expense,       'not_income'),
+      (1, 'livre',              v_ft_free,          '',                     'test'),
+      (1, 'idempotente',        v_ft_idem,          'active_note',          'test'),
+      (1, 'externa dente',      v_ft_ext_tooth,     'external_note',        'test'),
+      (1, 'externa pagamento',  v_ft_ext_ft,        'external_note',        'test'),
+      (1, 'externa descricao',  v_ft_ext_desc,      'external_note',        'test'),
+      (1, 'manual mesmo amb.',  v_ft_manual,        'external_note',        'test'),
+      (1, 'antes do corte',     v_ft_before,        'before_cutoff',        'production'),
+      (1, 'despesa',            v_ft_expense,       'not_income',           'test'),
       -- crédito: desde a Task 7c (20261202_nfse_fase2_credit_deposit.sql) o depósito
       -- segue as regras de qualquer receita (antes: 'patient_credit')
-      (1, 'credito',            v_ft_credit,        ''),
-      (1, 'credito antigo',     v_ft_credit_before, 'before_cutoff'),
-      (1, 'sem data',           v_ft_nodate,        'payment_date_missing'),
-      (1, 'credito sem data',   v_ft_credit_nodate, 'payment_date_missing'),
-      (1, 'parcela irma',       v_ft_sib_b,         ''),
-      (2, 'sem corte',          v_ft_nocut,         'cutoff_not_set'),
-      (2, 'despesa sem corte',  v_ft_expense,       'not_income'),
-      (2, 'idem. sem corte',    v_ft_idem,          'active_note')
-    ) AS c(phase, name, ft, expected)
+      (1, 'credito',            v_ft_credit,        '',                     'test'),
+      (1, 'credito antigo',     v_ft_credit_before, 'before_cutoff',        'production'),
+      (1, 'sem data',           v_ft_nodate,        'payment_date_missing', 'test'),
+      (1, 'credito sem data',   v_ft_credit_nodate, 'payment_date_missing', 'test'),
+      (1, 'parcela irma',       v_ft_sib_b,         '',                     'test'),
+      (2, 'sem corte',          v_ft_nocut,         'cutoff_not_set',       'production'),
+      (2, 'despesa sem corte',  v_ft_expense,       'not_income',           'test'),
+      (2, 'idem. sem corte',    v_ft_idem,          'active_note',          'test')
+    ) AS c(phase, name, ft, expected, env)
     ORDER BY phase
   LOOP
     CONTINUE WHEN v_case.ft IS NULL;  -- caso pulado (sem data / sem orçamento livre)
@@ -260,7 +264,7 @@ BEGIN
     END IF;
     v_cases := v_cases + 1;
 
-    v_blocks := public.nfse_payment_blocks(v_case.ft, 'test');
+    v_blocks := public.nfse_payment_blocks(v_case.ft, v_case.env);
     v_first := COALESCE(v_blocks[1], '');
     IF v_first <> v_case.expected THEN
       RAISE EXCEPTION 'FALHA prévia "%": esperado 1º bloqueio "%", veio %', v_case.name, v_case.expected, v_blocks;
@@ -268,20 +272,34 @@ BEGIN
 
     v_outcome := NULL;
     BEGIN
-      SELECT * INTO v_r FROM public.nfse_reserve_dps(v_issuer, 'test', v_case.ft, v_city, v_doc_type, v_doc, '1',
-                                                     current_date);
-      v_outcome := CASE WHEN v_r.created THEN '' ELSE 'active_note' END;
-      IF v_r.created THEN v_created := v_created + 1; END IF;
-    EXCEPTION WHEN OTHERS THEN
-      v_outcome := CASE
-        WHEN SQLERRM LIKE 'NFSE_PATIENT_CREDIT%' THEN 'patient_credit'
-        WHEN SQLERRM LIKE 'NFSE_PAYMENT_DATE_MISSING%' THEN 'payment_date_missing'
-        WHEN SQLERRM LIKE 'NFSE_EXTERNAL_NOTE%' THEN 'external_note'
-        WHEN SQLERRM LIKE 'NFSE_BEFORE_CUTOFF%' THEN 'before_cutoff'
-        WHEN SQLERRM LIKE 'NFSE_CUTOFF_NOT_SET%' THEN 'cutoff_not_set'
-        WHEN SQLERRM LIKE '%não é receita%' THEN 'not_income'
-        ELSE 'erro: ' || SQLERRM
+      IF v_case.env = 'production' THEN
+        -- produção simulada (desfeita pelo RAISE no fim do subbloco)
+        UPDATE public.nfse_runtime_flags SET enabled = true WHERE key = 'production_emission';
+        ALTER TABLE public.nfse_issuers DISABLE TRIGGER nfse_issuers_status_guard;
+        UPDATE public.nfse_issuers SET status = 'production' WHERE id = v_issuer;
+        ALTER TABLE public.nfse_issuers ENABLE TRIGGER nfse_issuers_status_guard;
+      END IF;
+      BEGIN
+        SELECT * INTO v_r FROM public.nfse_reserve_dps(v_issuer, v_case.env, v_case.ft, v_city, v_doc_type, v_doc, '1',
+                                                       current_date);
+        v_outcome := CASE WHEN v_r.created THEN '' ELSE 'active_note' END;
+        IF v_r.created AND v_case.env = 'test' THEN v_created := v_created + 1; END IF;
+      EXCEPTION WHEN OTHERS THEN
+        v_outcome := CASE
+          WHEN SQLERRM LIKE 'NFSE_PATIENT_CREDIT%' THEN 'patient_credit'
+          WHEN SQLERRM LIKE 'NFSE_PAYMENT_DATE_MISSING%' THEN 'payment_date_missing'
+          WHEN SQLERRM LIKE 'NFSE_EXTERNAL_NOTE%' THEN 'external_note'
+          WHEN SQLERRM LIKE 'NFSE_BEFORE_CUTOFF%' THEN 'before_cutoff'
+          WHEN SQLERRM LIKE 'NFSE_CUTOFF_NOT_SET%' THEN 'cutoff_not_set'
+          WHEN SQLERRM LIKE '%não é receita%' THEN 'not_income'
+          ELSE 'erro: ' || SQLERRM
+        END;
       END;
+      IF v_case.env = 'production' THEN
+        RAISE EXCEPTION 'CHECK_SIMULACAO_DESFEITA';
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      IF SQLERRM <> 'CHECK_SIMULACAO_DESFEITA' THEN RAISE; END IF;
     END;
     IF v_outcome IS DISTINCT FROM v_first THEN
       RAISE EXCEPTION 'FALHA "%": prévia diz "%" (%), reserva fez "%"', v_case.name, v_first, v_blocks, v_outcome;
@@ -304,7 +322,7 @@ BEGIN
   -- lista completa (prévia): crédito antigo só tem o motivo do corte (a Task 7c
   -- tirou 'patient_credit', que vinha antes dele)
   UPDATE public.nfse_issuers SET app_emission_start_date = DATE '2020-01-01' WHERE id = v_issuer;
-  v_blocks := public.nfse_payment_blocks(v_ft_credit_before, 'test');
+  v_blocks := public.nfse_payment_blocks(v_ft_credit_before, 'production');
   IF v_blocks IS DISTINCT FROM ARRAY['before_cutoff'] THEN
     RAISE EXCEPTION 'FALHA: crédito antigo deveria dar {before_cutoff} (Task 7c), veio %', v_blocks;
   END IF;

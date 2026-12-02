@@ -23,6 +23,17 @@
 --   4) nfse_reserve_dps                   (+ ramo invalid_amount)
 -- nfse_payment_blocks (prévia) só repassa o núcleo e não muda.
 --
+-- Revisão final da fase 2 (decisão do usuário de 02/12/2026; a migration
+-- ainda não foi aplicada em produção, por isso a emenda é aqui):
+--   * I3: em 3), before_cutoff e cutoff_not_set só em p_environment =
+--     'production'. Em teste o corte não vale (nota sem validade fiscal);
+--     marcação externa (inclusive a regra antiga R12), invalid_amount,
+--     active_note, payment_date_missing e not_income continuam valendo.
+--     A reserva (4) não muda: segue o 1º bloqueio do núcleo.
+--   * I2: 3b) nfse_payment_warnings(_for_issuer), aviso que NÃO bloqueia:
+--     'legacy_tooth_mark'. O nfse-emit exige confirm_legacy_mark para emitir.
+--   * lista "sem NFS-e" e checklist (1 e 2) não mudam com a revisão.
+--
 -- Ordem: depois de 20261202_nfse_fase2_mark_per_payment.sql (a guarda abaixo
 -- aborta se ela não estiver aplicada).
 --
@@ -456,11 +467,16 @@ BEGIN
     v_blocks := array_append(v_blocks, 'external_note'::text);
   END IF;
 
-  IF v_issuer.app_emission_start_date IS NOT NULL AND v_ft.date < v_issuer.app_emission_start_date THEN
-    v_blocks := array_append(v_blocks, 'before_cutoff'::text);
-  END IF;
-  IF v_issuer.app_emission_start_date IS NULL THEN
-    v_blocks := array_append(v_blocks, 'cutoff_not_set'::text);
+  -- Revisão final (I3, decisão do usuário de 02/12/2026): a data de corte só
+  -- vale em PRODUÇÃO. Em teste (sem validade fiscal) pagamento antes do corte
+  -- ou emissor sem corte pode ser emitido; todas as regras acima continuam.
+  IF p_environment = 'production' THEN
+    IF v_issuer.app_emission_start_date IS NOT NULL AND v_ft.date < v_issuer.app_emission_start_date THEN
+      v_blocks := array_append(v_blocks, 'before_cutoff'::text);
+    END IF;
+    IF v_issuer.app_emission_start_date IS NULL THEN
+      v_blocks := array_append(v_blocks, 'cutoff_not_set'::text);
+    END IF;
   END IF;
 
   RETURN v_blocks;
@@ -469,6 +485,97 @@ $$;
 
 REVOKE ALL ON FUNCTION public.nfse_payment_blocks_for_issuer(uuid, uuid, text)
   FROM PUBLIC, anon, authenticated, service_role;
+
+-- ------------------------------------------------------------
+-- 3b) Avisos (não bloqueiam) da emissão por pagamento — revisão final (I2).
+--     'legacy_tooth_mark': o dente do pagamento (orçamento + dente) tem
+--     marcação externa ANTIGA (sem pagamento) e o pagamento é do corte em
+--     diante. Pela R12 essa marcação não cobre mais o pagamento, mas ela
+--     costumava registrar uma nota do valor do item inteiro (parcelas futuras
+--     inclusive): o nfse-emit exige confirmação explícita (spec §10b).
+--     Antes do corte (ou sem corte) não há aviso: a regra antiga já bloqueia
+--     (external_note). Vale igual em teste e em produção.
+--     Núcleo sem privilégio para os papéis da API; a prévia, só service_role.
+-- ------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.nfse_payment_warnings_for_issuer(
+  p_issuer_id uuid,
+  p_financial_transaction_id uuid
+)
+RETURNS text[]
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_issuer public.nfse_issuers%ROWTYPE;
+  v_ft public.financial_transactions%ROWTYPE;
+  v_warnings text[] := ARRAY[]::text[];
+BEGIN
+  SELECT * INTO v_issuer FROM public.nfse_issuers WHERE id = p_issuer_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'nfse_payment_warnings: emissor não encontrado';
+  END IF;
+  SELECT * INTO v_ft FROM public.financial_transactions ft
+  WHERE ft.id = p_financial_transaction_id AND ft.clinic_id = v_issuer.clinic_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'nfse_payment_warnings: pagamento não pertence à clínica do emissor';
+  END IF;
+
+  IF v_ft.type = 'income'
+     AND v_issuer.app_emission_start_date IS NOT NULL
+     AND v_ft.date IS NOT NULL
+     AND v_ft.date >= v_issuer.app_emission_start_date
+     AND v_ft.related_entity_id IS NOT NULL
+     AND v_ft.tooth_index IS NOT NULL
+     AND EXISTS (
+       SELECT 1 FROM public.nfse_documents n
+       WHERE n.clinic_id = v_ft.clinic_id
+         AND n.environment = 'production'
+         AND n.status IN ('issued', 'substituted')
+         AND n.issued_externally
+         AND n.financial_transaction_id IS NULL
+         AND n.budget_id = v_ft.related_entity_id
+         AND n.tooth_index = v_ft.tooth_index
+     ) THEN
+    v_warnings := array_append(v_warnings, 'legacy_tooth_mark'::text);
+  END IF;
+
+  RETURN v_warnings;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.nfse_payment_warnings_for_issuer(uuid, uuid)
+  FROM PUBLIC, anon, authenticated, service_role;
+
+-- Prévia/emissão (edge function): avisos do pagamento para o emissor da
+-- clínica do pagamento (emissor único por conta), como nfse_payment_blocks.
+CREATE OR REPLACE FUNCTION public.nfse_payment_warnings(
+  p_financial_transaction_id uuid
+)
+RETURNS text[]
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_issuer_id uuid;
+BEGIN
+  SELECT i.id INTO v_issuer_id
+  FROM public.financial_transactions ft
+  JOIN public.nfse_issuers i ON i.clinic_id = ft.clinic_id AND i.kind = 'account'
+  WHERE ft.id = p_financial_transaction_id;
+  IF v_issuer_id IS NULL THEN
+    RAISE EXCEPTION 'nfse_payment_warnings: pagamento ou emissor da clínica não encontrado';
+  END IF;
+  RETURN public.nfse_payment_warnings_for_issuer(v_issuer_id, p_financial_transaction_id);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.nfse_payment_warnings(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.nfse_payment_warnings(uuid) TO service_role;
+
 
 
 -- ------------------------------------------------------------

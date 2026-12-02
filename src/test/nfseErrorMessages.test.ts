@@ -58,6 +58,8 @@ describe('nfseErrorMessage: todo código dos handlers tem mensagem própria', ()
     // reserva / blocks
     'external_note', 'before_cutoff', 'cutoff_not_set', 'patient_credit', 'payment_date_missing', 'not_income',
     'active_note',
+    // confirmação da marcação antiga no dente (revisão final, I2)
+    'legacy_mark_confirmation_required',
     // problems do tomador
     'taker_document_missing', 'taker_document_invalid', 'taker_name_missing',
   ];

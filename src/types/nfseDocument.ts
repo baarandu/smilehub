@@ -149,12 +149,16 @@ export interface NfseEmitInput {
   description?: string;
   /** Obrigatório em teste; em produção substitui o tomador resolvido do pagamento. */
   taker?: NfseTaker;
+  /** Confirmação explícita do aviso legacy_tooth_mark (sem ela o servidor responde 409). */
+  confirm_legacy_mark?: boolean;
 }
 
 export interface NfsePreview {
   environment: 'production' | 'test';
-  /** Códigos de bloqueio (external_note, before_cutoff, active_note, ...); o 1º é o que a reserva aplicaria. */
+  /** Códigos de bloqueio (external_note, before_cutoff, active_note, ...); o 1º é o que a reserva aplicaria. Corte só em produção. */
   blocks: string[];
+  /** Avisos que não bloqueiam mas pedem confirmação (legacy_tooth_mark). Ausente em servidor antigo. */
+  warnings?: string[];
   amount: number;
   competence_default: string | null;
   description_default: string;

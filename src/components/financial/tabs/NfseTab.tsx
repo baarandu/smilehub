@@ -16,7 +16,9 @@ import {
   useAppNotesByMonth, useNotesForPayments,
 } from '@/hooks/useNfseDocuments';
 import { NfseUploadDialog } from '@/components/nfse/NfseUploadDialog';
-import { isActive, isCountedNote, isExistingNote, latestRejectedByPayment, nfseOrigin } from '@/components/nfse/nfseDocumentState';
+import {
+  emitCutoffBlock, isActive, isCountedNote, isExistingNote, latestRejectedByPayment, nfseOrigin,
+} from '@/components/nfse/nfseDocumentState';
 import { NfseStatusBadge } from '@/components/nfse/NfseStatusBadge';
 import { IssueNfseDialog } from '@/components/nfse/IssueNfseDialog';
 import { NfseAppNoteActions } from '@/components/nfse/NfseAppNoteActions';
@@ -275,18 +277,14 @@ export function NfseNeedingActionCount() {
   );
 }
 
-/** Emitir pela lista "sem NFS-e": recurso, emissor pronto e papel; data de corte decidida aqui (o diálogo confere o resto). */
-function useEmitGate() {
+/** Emitir pela lista "sem NFS-e": recurso, emissor pronto e papel; data de corte (só produção) decidida aqui (o diálogo confere o resto). */
+function useEmitGate(environment: 'test' | 'production') {
   const { clinicId, roles } = useClinic();
   const { enabled: featureOn } = useClinicFeature('nfse');
   const { data: issuer } = useNfseIssuer(featureOn ? clinicId : null);
   const visible = featureOn && !!issuer && EMIT_ISSUER_STATUSES.includes(issuer.status) && canEmitNfse(roles ?? []);
   const cutoff = issuer?.app_emission_start_date ?? null;
-  const blockFor = (p: PaymentWithoutNfse): string | null => {
-    if (!cutoff) return 'cutoff_not_set';
-    if (p.transaction_date < cutoff) return 'before_cutoff';
-    return null;
-  };
+  const blockFor = (p: PaymentWithoutNfse): string | null => emitCutoffBlock(cutoff, p.transaction_date, environment);
   return { visible, blockFor };
 }
 
@@ -307,7 +305,7 @@ function NfseMonthList({ year, month }: { year: number; month: number }) {
   const [uploadOpen, setUploadOpen] = useState(false);
   const [issueFor, setIssueFor] = useState<string | null>(null);
   const { items: needingAction, environment } = useNfseNeedingAction();
-  const emitGate = useEmitGate();
+  const emitGate = useEmitGate(environment);
   const { enabled: featureOn } = useClinicFeature('nfse');
   // R18: enquanto a produção está travada o sistema emite em teste; essas notas ficam numa seção própria
   // (a lista/totais/ZIP abaixo seguem só produção).

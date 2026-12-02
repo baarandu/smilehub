@@ -1,5 +1,6 @@
 // Ambiente efetivo e dados do pagamento para a emissão por pagamento (prévia e emissão).
 // Os bloqueios vêm do banco (nfse_payment_blocks): mesma regra da reserva, sem cópia em TypeScript.
+// Os avisos também (nfse_payment_warnings).
 import type { IssuerRow } from "./issuerContext.ts";
 
 export type NfseEnvironment = "test" | "production";
@@ -14,8 +15,16 @@ export type Block =
   | "invalid_amount"
   | "active_note"
   | "external_note"
+  // data de corte: só em produção (revisão final, I3 — em teste o corte não vale)
   | "before_cutoff"
   | "cutoff_not_set";
+
+/**
+ * Avisos que NÃO bloqueiam (nfse_payment_warnings). 'legacy_tooth_mark': o dente do pagamento tem
+ * marcação externa antiga (sem pagamento) e o pagamento é do corte em diante — a emissão exige
+ * confirm_legacy_mark (revisão final, I2; spec §10b).
+ */
+export type Warning = "legacy_tooth_mark";
 
 export type PaymentRow = {
   id: string;
@@ -37,6 +46,8 @@ export type PaymentEmission = {
   patient: { name: string; cpf: string | null } | null;
   /** Ordem da reserva: o 1º é o que nfse_reserve_dps faria. */
   blocks: Block[];
+  /** Avisos que pedem confirmação explícita, sem bloquear. */
+  warnings: Warning[];
   /** Nota do app ativa neste (pagamento, ambiente). */
   existing?: { document_id: string; status: string };
 };
@@ -108,8 +119,17 @@ export async function loadPaymentForEmission(
     p_environment: environment,
   });
   if (bError || !Array.isArray(blocks)) throw new Error("blocks_failed");
+  const { data: warnings, error: wError } = await supabase.rpc("nfse_payment_warnings", {
+    p_financial_transaction_id: ftId,
+  });
+  if (wError || !Array.isArray(warnings)) throw new Error("warnings_failed");
 
-  const out: PaymentEmission = { payment: payment as PaymentRow, patient, blocks: blocks as Block[] };
+  const out: PaymentEmission = {
+    payment: payment as PaymentRow,
+    patient,
+    blocks: blocks as Block[],
+    warnings: warnings as Warning[],
+  };
   if (blocks.includes("active_note")) {
     const { data: docs, error: dError } = await supabase
       .from("nfse_documents")

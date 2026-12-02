@@ -1,4 +1,4 @@
-// Supabase falso (tabelas em memória, rpcs nfse_reserve_dps/nfse_payment_blocks/nfse_production_enabled, storage) para testes das funções NFS-e.
+// Supabase falso (tabelas em memória, rpcs nfse_reserve_dps/nfse_payment_blocks/nfse_payment_warnings/nfse_production_enabled, storage) para testes das funções NFS-e.
 // Só deve ser importado por testes.
 export type Row = Record<string, unknown>;
 type Res = { data: unknown; error: unknown; count?: number };
@@ -137,18 +137,41 @@ export class FakeSupabase {
     if (ft.amount == null || Number(ft.amount) <= 0) out.push("invalid_amount");
     const active = this.activeDoc(ftId, env);
     if (active) out.push(active.issuer_id ? "active_note" : "external_note");
+    const cutoff = issuer?.app_emission_start_date as string | null | undefined;
+    // R12: o vínculo amplo (orçamento + dente) só cobre pagamento antes do corte (sem corte: sempre);
+    // marcação por pagamento (7b) cobre só o próprio pagamento
+    const wide = !cutoff || !ft.date || String(ft.date) < cutoff;
     const external = (this.tables.nfse_documents ?? []).some((n) =>
       n.clinic_id === ft.clinic_id && n.environment === "production" &&
       ["issued", "substituted"].includes(String(n.status)) &&
       (n.financial_transaction_id === ft.id ||
-        (n.budget_id != null && n.budget_id === ft.related_entity_id && n.tooth_index != null &&
+        (wide && !(n.issued_externally && n.financial_transaction_id != null) &&
+          n.budget_id != null && n.budget_id === ft.related_entity_id && n.tooth_index != null &&
           n.tooth_index === ft.tooth_index))
     );
     if (external && !out.includes("external_note")) out.push("external_note");
-    const cutoff = issuer?.app_emission_start_date as string | null | undefined;
-    if (cutoff && ft.date && String(ft.date) < cutoff) out.push("before_cutoff");
-    if (!cutoff) out.push("cutoff_not_set");
+    // revisão final (I3): o corte só vale em produção
+    if (env === "production") {
+      if (cutoff && ft.date && String(ft.date) < cutoff) out.push("before_cutoff");
+      if (!cutoff) out.push("cutoff_not_set");
+    }
     return out;
+  }
+
+  // Emula public.nfse_payment_warnings_for_issuer (revisão final, I2).
+  warningsFor(ftId: unknown): string[] | null {
+    const ft = (this.tables.financial_transactions ?? []).find((f) => f.id === ftId);
+    if (!ft) return null;
+    const issuer = (this.tables.nfse_issuers ?? []).find((i) => i.clinic_id === ft.clinic_id);
+    const cutoff = issuer?.app_emission_start_date as string | null | undefined;
+    if (ft.type !== "income" || !cutoff || !ft.date || String(ft.date) < cutoff) return [];
+    if (ft.related_entity_id == null || ft.tooth_index == null) return [];
+    const legacy = (this.tables.nfse_documents ?? []).some((n) =>
+      n.clinic_id === ft.clinic_id && n.environment === "production" &&
+      ["issued", "substituted"].includes(String(n.status)) && n.issued_externally === true &&
+      n.financial_transaction_id == null && n.budget_id === ft.related_entity_id && n.tooth_index === ft.tooth_index
+    );
+    return legacy ? ["legacy_tooth_mark"] : [];
   }
 
   // Emula nfse_reserve_dps: valida doc/cidade contra o emissor, incrementa a sequência e cria a nota.
@@ -158,6 +181,10 @@ export class FakeSupabase {
       return Promise.resolve({ data: null, error: { message: "rpc boom" } });
     }
     if (fn === "nfse_production_enabled") return Promise.resolve({ data: this.productionEnabled, error: null });
+    if (fn === "nfse_payment_warnings") {
+      const w = this.warningsFor(args.p_financial_transaction_id);
+      return Promise.resolve(w ? { data: w, error: null } : { data: null, error: { message: "não encontrado" } });
+    }
     if (fn === "nfse_payment_blocks") {
       const b = this.blocksFor(args.p_financial_transaction_id, args.p_environment);
       return Promise.resolve(b ? { data: b, error: null } : { data: null, error: { message: "não encontrado" } });

@@ -72,6 +72,19 @@ describe('nfseDocumentsService: emissão, recuperação e cancelamento', () => {
     });
   });
 
+  it('emit envia confirm_legacy_mark só quando confirmado', async () => {
+    ok({ document_id: 'd1', status: 'issued' });
+    await nfseDocumentsService.emit({ financial_transaction_id: 'ft', competence: '2026-12-01', confirm_legacy_mark: true });
+    expect(invoke).toHaveBeenLastCalledWith('nfse-emit', {
+      body: { mode: 'emit', financial_transaction_id: 'ft', competence: '2026-12-01', confirm_legacy_mark: true },
+    });
+    ok({ document_id: 'd1', status: 'issued' });
+    await nfseDocumentsService.emit({ financial_transaction_id: 'ft', competence: '2026-12-01', confirm_legacy_mark: false });
+    expect(invoke).toHaveBeenLastCalledWith('nfse-emit', {
+      body: { mode: 'emit', financial_transaction_id: 'ft', competence: '2026-12-01' },
+    });
+  });
+
   it('emit com 202 pending_check devolve pending_check', async () => {
     ok({ document_id: 'd1', status: 'pending_check' });
     expect((await nfseDocumentsService.emit({ financial_transaction_id: 'ft', competence: '2026-12-01' })).outcome)

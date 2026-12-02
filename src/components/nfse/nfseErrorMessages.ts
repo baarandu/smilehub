@@ -33,6 +33,7 @@ const MESSAGES: Record<string, string> = {
   external_note: 'Já marcada como emitida fora do sistema',
   before_cutoff: 'Pagamento anterior à data de corte: a nota é tratada fora do sistema.',
   cutoff_not_set: 'Defina a data de corte nas configurações do emissor para emitir por pagamento.',
+  legacy_mark_confirmation_required: 'Este dente tem uma nota antiga marcada como emitida fora do sistema. Confirme que esta parcela ainda não está coberta por aquela nota.',
   patient_credit: 'Crédito do paciente não recebe nota. A nota é do procedimento que o consumiu.',
   payment_date_missing: 'Este pagamento está sem data. Preencha a data para emitir.',
   future_competence: 'A competência não pode ser uma data futura.',

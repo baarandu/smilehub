@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   nfseOrigin, isActive, isInFlight, verifyAvailableAt, isQueueStale, canDeleteFromApp, isExistingNote, isCountedNote,
+  emitCutoffBlock,
 } from '@/components/nfse/nfseDocumentState';
 
 describe('nfseOrigin', () => {
@@ -83,5 +84,19 @@ describe('isExistingNote / isCountedNote', () => {
   it('contadas: emitida, substituída e cancelada; em andamento/rejeitada/retirada não', () => {
     expect(['issued', 'substituted', 'canceled'].every((status) => isCountedNote({ status } as never))).toBe(true);
     expect(['queued', 'pending_check', 'processing', 'rejected', 'withdrawn'].some((status) => isCountedNote({ status } as never))).toBe(false);
+  });
+});
+
+// Revisão final (I3, decisão de 02/12/2026): o botão Emitir da lista "sem NFS-e" segue o servidor —
+// a data de corte só bloqueia em produção.
+describe('emitCutoffBlock', () => {
+  it('teste: nunca bloqueia pelo corte (antes do corte ou sem corte)', () => {
+    expect(emitCutoffBlock('2026-12-10', '2026-11-15', 'test')).toBeNull();
+    expect(emitCutoffBlock(null, '2026-11-15', 'test')).toBeNull();
+  });
+  it('produção: antes do corte → before_cutoff; sem corte → cutoff_not_set; do corte em diante → livre', () => {
+    expect(emitCutoffBlock('2026-12-10', '2026-11-15', 'production')).toBe('before_cutoff');
+    expect(emitCutoffBlock(null, '2026-11-15', 'production')).toBe('cutoff_not_set');
+    expect(emitCutoffBlock('2026-12-10', '2026-12-10', 'production')).toBeNull();
   });
 });

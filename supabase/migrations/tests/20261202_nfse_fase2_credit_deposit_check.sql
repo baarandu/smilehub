@@ -166,14 +166,25 @@ BEGIN
   IF v_ft_credit_before = ANY (v_list) THEN
     RAISE EXCEPTION 'FALHA 2: depósito de crédito ANTES do corte apareceu na lista';
   END IF;
-  v_blocks := public.nfse_payment_blocks(v_ft_credit_before, 'test');
+  -- o corte só vale em PRODUÇÃO desde a revisão final (I3, decisão de
+  -- 02/12/2026; em teste não vale): prévia de produção e reserva em produção
+  -- simulada num subbloco desfeito no fim
+  v_blocks := public.nfse_payment_blocks(v_ft_credit_before, 'production');
   IF v_blocks IS DISTINCT FROM ARRAY['before_cutoff'] THEN
     RAISE EXCEPTION 'FALHA 2: depósito antes do corte deveria dar {before_cutoff}, veio %', v_blocks;
   END IF;
   v_err := NULL;
   BEGIN
-    PERFORM public.nfse_reserve_dps(v_issuer, 'test', v_ft_credit_before, v_city, v_doc_type, v_doc, '1', current_date);
-  EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
+    UPDATE public.nfse_runtime_flags SET enabled = true WHERE key = 'production_emission';
+    UPDATE public.nfse_issuers SET status = 'production' WHERE id = v_issuer;
+    BEGIN
+      PERFORM public.nfse_reserve_dps(v_issuer, 'production', v_ft_credit_before, v_city, v_doc_type, v_doc, '1',
+                                      current_date);
+    EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
+    END;
+    RAISE EXCEPTION 'CHECK_SIMULACAO_DESFEITA';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM <> 'CHECK_SIMULACAO_DESFEITA' THEN RAISE; END IF;
   END;
   IF v_err IS NULL OR v_err NOT LIKE 'NFSE_BEFORE_CUTOFF%' THEN
     RAISE EXCEPTION 'FALHA 2: esperado NFSE_BEFORE_CUTOFF, veio %', COALESCE(v_err, 'sucesso');
@@ -202,8 +213,8 @@ BEGIN
   IF v_chk IS DISTINCT FROM v_cnt THEN
     RAISE EXCEPTION 'FALHA 3: checklist conta % pendências e a lista tem % (jun/2021, sem corte)', v_chk, v_cnt;
   END IF;
-  -- sem corte o depósito também não reserva (regra de antes, inalterada)
-  v_blocks := public.nfse_payment_blocks(v_ft_credit_nocut, 'test');
+  -- sem corte o depósito também não reserva em produção (em teste o corte não vale: revisão final, I3)
+  v_blocks := public.nfse_payment_blocks(v_ft_credit_nocut, 'production');
   IF v_blocks IS DISTINCT FROM ARRAY['cutoff_not_set'] THEN
     RAISE EXCEPTION 'FALHA 3: depósito com emissor sem corte deveria dar {cutoff_not_set}, veio %', v_blocks;
   END IF;

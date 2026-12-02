@@ -92,7 +92,14 @@ function parseTestNote(b: Record<string, unknown>): TestNoteBody | null {
 // ---------------------------------------------------------------------------------------------
 // emit (pagamento)
 // ---------------------------------------------------------------------------------------------
-type EmitBody = { ftId: string; description: string | null; competence: string; taker?: Taker };
+type EmitBody = {
+  ftId: string;
+  description: string | null;
+  competence: string;
+  taker?: Taker;
+  /** Revisão final (I2): confirmação explícita do aviso legacy_tooth_mark. */
+  confirmLegacyMark: boolean;
+};
 
 /** Texto fixo da descrição quando o emissor não tem default_description. */
 export const FALLBACK_DESCRIPTION = "Serviços odontológicos";
@@ -109,7 +116,13 @@ function parseEmit(b: Record<string, unknown>): EmitBody | null {
   const description = b.description === undefined || b.description === null ? null : parseDescription(b.description);
   if (description === null && b.description !== undefined && b.description !== null) return null;
   if (!isRealDate(b.competence)) return null;
-  const out: EmitBody = { ftId: b.financial_transaction_id as string, description, competence: b.competence };
+  if (b.confirm_legacy_mark !== undefined && typeof b.confirm_legacy_mark !== "boolean") return null;
+  const out: EmitBody = {
+    ftId: b.financial_transaction_id as string,
+    description,
+    competence: b.competence,
+    confirmLegacyMark: b.confirm_legacy_mark === true,
+  };
   if (b.taker !== undefined && b.taker !== null) {
     if (typeof b.taker !== "object") return null;
     const t = b.taker as Record<string, unknown>;
@@ -172,7 +185,7 @@ async function handlePreview(c: Ctx, ftId: string): Promise<Response> {
     if (e instanceof PaymentAccessError) return forbidden();
     throw e;
   }
-  const { payment, patient, blocks, existing } = pe;
+  const { payment, patient, blocks, warnings, existing } = pe;
   const description_default = environment === "test"
     ? testDescription(issuer)
     : sanitizeXmlText(String(issuer.default_description || payment.description || ""));
@@ -180,6 +193,8 @@ async function handlePreview(c: Ctx, ftId: string): Promise<Response> {
   const out: Record<string, unknown> = {
     environment,
     blocks,
+    // avisos que pedem confirmação no diálogo (não bloqueiam): ex. legacy_tooth_mark
+    warnings,
     amount: Number(payment.amount),
     competence_default,
     description_default,
@@ -249,13 +264,17 @@ async function handleEmit(c: Ctx, body: EmitBody): Promise<Response> {
     if (e instanceof PaymentAccessError) return forbidden();
     throw e;
   }
-  const { payment, patient, blocks, existing } = pe;
+  const { payment, patient, blocks, warnings, existing } = pe;
   if (blocks[0] === "active_note") {
     // idempotente: a nota do app já existe (se sumiu no meio, a reserva decide)
     if (existing) return json(200, { document_id: existing.document_id, status: existing.status, existing: true });
   } else if (blocks.length > 0) {
     return json(400, { code: blocks[0] });
   }
+  // Revisão final (I2, spec §10b): dente com marcação antiga (nota do item inteiro, parcelas futuras
+  // inclusive) → só emite com confirmação explícita de que esta parcela não está coberta. Antes de reservar.
+  const legacyMark = warnings.includes("legacy_tooth_mark");
+  if (legacyMark && !body.confirmLegacyMark) return json(409, { code: "legacy_mark_confirmation_required" });
 
   const amount = Number(payment.amount);
   if (!Number.isFinite(amount) || amount <= 0 || amount >= 1e12) return json(400, { code: "invalid_amount" });
@@ -322,6 +341,7 @@ async function handleEmit(c: Ctx, body: EmitBody): Promise<Response> {
         document_id: documentId,
         environment,
         outcome,
+        ...(legacyMark ? { legacy_mark_confirmed: true } : {}),
         ...(r ? auditMeta(r) : {}),
       },
     });

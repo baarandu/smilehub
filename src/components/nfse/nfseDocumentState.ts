@@ -75,6 +75,22 @@ export function coveredByToothWide(paymentDate: string | null | undefined, cutof
   return paymentDate < cutoff;
 }
 
+/**
+ * Bloqueio de corte do botão "Emitir" da lista "sem NFS-e" (o diálogo confere o resto pelo preview).
+ * Mesma regra de nfse_payment_blocks: o corte só vale em PRODUÇÃO; em teste nunca bloqueia
+ * (revisão final, decisão de 02/12/2026). Datas YYYY-MM-DD.
+ */
+export function emitCutoffBlock(
+  cutoff: string | null | undefined,
+  paymentDate: string,
+  environment: NfseEnvironment,
+): 'before_cutoff' | 'cutoff_not_set' | null {
+  if (environment !== 'production') return null;
+  if (!cutoff) return 'cutoff_not_set';
+  if (paymentDate < cutoff) return 'before_cutoff';
+  return null;
+}
+
 type ActionDoc = Pick<NfseDocument, 'id' | 'status' | 'issuer_id' | 'financial_transaction_id' | 'environment' | 'created_at'>
   & Partial<Pick<NfseDocument, 'queued_since' | 'rejection_code' | 'rejection_message' | 'last_attempt_at' | 'next_attempt_at'>>;
 

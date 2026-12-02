@@ -5,6 +5,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Textarea } from '@/components/ui/textarea';
 import { AlertTriangle, CheckCircle2, Clock, Loader2, XCircle } from 'lucide-react';
 import { useEmitNfse, useNfsePreview } from '@/hooks/useNfseDocuments';
@@ -21,6 +22,7 @@ interface Props {
 }
 
 const TEST_WARNING = 'Nota de teste: digite o CPF e o nome de alguém da equipe que concordou. Não use dados do paciente.';
+const LEGACY_MARK_WARNING = 'Este dente já tem uma nota marcada como emitida fora do sistema (registro antigo). Confirme que esta parcela ainda não está coberta por aquela nota.';
 
 const digits = (s: string) => s.replace(/\D/g, '');
 
@@ -100,6 +102,9 @@ function IssueForm({ preview, transactionId, onDone }: {
   const [competence, setCompetence] = useState(preview.competence_default ?? '');
   const [description, setDescription] = useState(preview.description_default ?? '');
   const [error, setError] = useState<string | null>(null);
+  // revisão final (I2): marcação antiga no dente → confirmação explícita (o servidor exige confirm_legacy_mark)
+  const legacyMark = (preview.warnings ?? []).includes('legacy_tooth_mark');
+  const [legacyConfirmed, setLegacyConfirmed] = useState(false);
   const emit = useEmitNfse();
 
   const blocked = preview.blocks.length > 0;
@@ -109,7 +114,8 @@ function IssueForm({ preview, transactionId, onDone }: {
   const takerOk = (d.length === 11 || d.length === 14) && name.trim().length > 0;
   const today = todayBrasilia();
   const competenceOk = !!competence && competence <= today;
-  const canSubmit = !blocked && !destWarning && takerOk && competenceOk && (isTest || description.trim().length > 0) && !emit.isPending;
+  const canSubmit = !blocked && !destWarning && takerOk && competenceOk && (isTest || description.trim().length > 0)
+    && (!legacyMark || legacyConfirmed) && !emit.isPending;
 
   const submit = async () => {
     setError(null);
@@ -120,6 +126,7 @@ function IssueForm({ preview, transactionId, onDone }: {
         // em teste o servidor ignora a descrição: nem envia
         ...(isTest ? {} : { description: description.trim() }),
         taker: { docType: d.length === 14 ? 'cnpj' : 'cpf', doc: d, name: name.trim() },
+        ...(legacyMark ? { confirm_legacy_mark: true } : {}),
       });
       onDone(r);
     } catch (e) {
@@ -221,6 +228,24 @@ function IssueForm({ preview, transactionId, onDone }: {
               id="nfse-description" rows={2} value={description} disabled={blocked}
               onChange={(e) => setDescription(e.target.value)}
             />
+          </div>
+        )}
+
+        {legacyMark && !blocked && (
+          <div className="space-y-2 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+            <p className="flex gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              {LEGACY_MARK_WARNING}
+            </p>
+            <div className="flex items-center gap-2">
+              <Checkbox
+                id="nfse-legacy-confirm" checked={legacyConfirmed}
+                onCheckedChange={(v) => setLegacyConfirmed(v === true)}
+              />
+              <Label htmlFor="nfse-legacy-confirm" className="text-sm font-normal">
+                Confirmo que esta parcela ainda não está coberta pela nota antiga
+              </Label>
+            </div>
           </div>
         )}
 

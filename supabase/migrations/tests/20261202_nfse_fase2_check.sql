@@ -50,6 +50,7 @@ DECLARE
   v_seq_before bigint;
   v_seq_after bigint;
   v_err text;
+  v_err_prod text;
   v_state text;
   v_failed boolean;
   v_cnt int;
@@ -322,27 +323,44 @@ BEGIN
   END IF;
 
   -- ----------------------------------------------------------
-  -- corte
+  -- corte — só em PRODUÇÃO desde a revisão final (I3, decisão de 02/12/2026:
+  -- em teste o corte não vale; ver tests/20261202_nfse_fase2_zero_amount_check.sql).
+  -- Produção simulada num subbloco desfeito no fim (chave ligada + emissor em
+  -- production; o guard do emissor desligado só para pô-lo em produção sem
+  -- corte, estado que os triggers não deixam existir). Vale rodando este
+  -- check logo depois da sua migration ou depois de todas.
   -- ----------------------------------------------------------
   v_err := NULL;
+  v_err_prod := NULL;
   BEGIN
-    PERFORM public.nfse_reserve_dps(v_issuer, 'test', v_ft_before, v_city, v_doc_type, v_doc, '1', current_date);
-  EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
+    UPDATE public.nfse_runtime_flags SET enabled = true WHERE key = 'production_emission';
+    UPDATE public.nfse_issuers SET status = 'production' WHERE id = v_issuer;
+    BEGIN
+      PERFORM public.nfse_reserve_dps(v_issuer, 'production', v_ft_before, v_city, v_doc_type, v_doc, '1', current_date);
+    EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
+    END;
+    ALTER TABLE public.nfse_issuers DISABLE TRIGGER nfse_issuers_status_guard;
+    UPDATE public.nfse_issuers SET app_emission_start_date = NULL WHERE id = v_issuer;
+    ALTER TABLE public.nfse_issuers ENABLE TRIGGER nfse_issuers_status_guard;
+    BEGIN
+      PERFORM public.nfse_reserve_dps(v_issuer, 'production', v_ft_nocut, v_city, v_doc_type, v_doc, '1', current_date);
+    EXCEPTION WHEN OTHERS THEN v_err_prod := SQLERRM;
+    END;
+    RAISE EXCEPTION 'CHECK_SIMULACAO_DESFEITA';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM <> 'CHECK_SIMULACAO_DESFEITA' THEN RAISE; END IF;
   END;
   IF v_err IS NULL OR v_err NOT LIKE 'NFSE_BEFORE_CUTOFF%' THEN
     RAISE EXCEPTION 'FALHA corte: esperado NFSE_BEFORE_CUTOFF, veio %', COALESCE(v_err, 'sucesso');
   END IF;
-
-  UPDATE public.nfse_issuers SET app_emission_start_date = NULL WHERE id = v_issuer;
-  v_err := NULL;
-  BEGIN
-    PERFORM public.nfse_reserve_dps(v_issuer, 'test', v_ft_nocut, v_city, v_doc_type, v_doc, '1', current_date);
-  EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
-  END;
-  IF v_err IS NULL OR v_err NOT LIKE 'NFSE_CUTOFF_NOT_SET%' THEN
-    RAISE EXCEPTION 'FALHA corte: emissor sem data — esperado NFSE_CUTOFF_NOT_SET, veio %', COALESCE(v_err, 'sucesso');
+  IF v_err_prod IS NULL OR v_err_prod NOT LIKE 'NFSE_CUTOFF_NOT_SET%' THEN
+    RAISE EXCEPTION 'FALHA corte: emissor sem data — esperado NFSE_CUTOFF_NOT_SET, veio %', COALESCE(v_err_prod, 'sucesso');
   END IF;
-  UPDATE public.nfse_issuers SET app_emission_start_date = DATE '2020-01-01' WHERE id = v_issuer;
+  IF (SELECT status FROM public.nfse_issuers WHERE id = v_issuer) = 'production'
+     OR (SELECT app_emission_start_date FROM public.nfse_issuers WHERE id = v_issuer) IS DISTINCT FROM DATE '2020-01-01'
+     OR public.nfse_production_enabled() THEN
+    RAISE EXCEPTION 'FALHA interna do script: simulação de produção não foi desfeita';
+  END IF;
 
   -- despesa não é pagamento emitível
   v_err := NULL;

@@ -176,3 +176,63 @@ describe('IssueNfseDialog: pagamento que já tem nota de teste emitida', () => {
     expect(confirmBtn()).toBeNull();
   });
 });
+
+describe('IssueNfseDialog: revisão final (teste ignora o corte; marcação antiga no dente)', () => {
+  const LEGACY_TEXT = 'Este dente já tem uma nota marcada como emitida fora do sistema (registro antigo). Confirme que esta parcela ainda não está coberta por aquela nota.';
+
+  it('diálogo em teste não mostra bloqueio de corte', async () => {
+    // o servidor não devolve before_cutoff/cutoff_not_set em teste: o diálogo segue só os bloqueios do preview
+    preview = base({ blocks: [] });
+    emitFn.mockResolvedValue({ outcome: 'issued', documentId: 'd1' });
+    renderIt();
+    expect(screen.queryByText(/data de corte/i)).toBeNull();
+    expect(screen.queryByText(/Não dá para emitir/)).toBeNull();
+    fillTaker();
+    expect(confirmBtn()).toBeEnabled();
+    fireEvent.click(confirmBtn()!);
+    await waitFor(() => expect(emitFn).toHaveBeenCalled());
+  });
+
+  it('aviso legacy_tooth_mark: texto e caixa de confirmação obrigatória antes de "Confirmar e emitir"', async () => {
+    preview = base({ warnings: ['legacy_tooth_mark'] });
+    emitFn.mockResolvedValue({ outcome: 'issued', documentId: 'd1' });
+    renderIt();
+    expect(screen.getByText(LEGACY_TEXT)).toBeInTheDocument();
+    fillTaker();
+    const box = screen.getByRole('checkbox', { name: /esta parcela ainda não está coberta/i });
+    expect(box).not.toBeChecked();
+    expect(confirmBtn()).toBeDisabled();
+    fireEvent.click(box);
+    expect(box).toBeChecked();
+    expect(confirmBtn()).toBeEnabled();
+    fireEvent.click(confirmBtn()!);
+    await waitFor(() => expect(emitFn).toHaveBeenCalled());
+    expect(emitFn.mock.calls[0][0]).toMatchObject({ financial_transaction_id: 'ft1', confirm_legacy_mark: true });
+  });
+
+  it('desmarcar a confirmação volta a desabilitar; sem aviso não há caixa nem confirm_legacy_mark', async () => {
+    preview = prod({ warnings: ['legacy_tooth_mark'] });
+    const { unmount } = renderIt();
+    const box = screen.getByRole('checkbox', { name: /esta parcela ainda não está coberta/i });
+    fireEvent.click(box);
+    expect(confirmBtn()).toBeEnabled();
+    fireEvent.click(box);
+    expect(confirmBtn()).toBeDisabled();
+    unmount();
+    preview = prod();
+    emitFn.mockResolvedValue({ outcome: 'issued', documentId: 'd1' });
+    renderIt();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    fireEvent.click(confirmBtn()!);
+    await waitFor(() => expect(emitFn).toHaveBeenCalled());
+    expect(emitFn.mock.calls[0][0]).not.toHaveProperty('confirm_legacy_mark');
+  });
+
+  it('409 legacy_mark_confirmation_required: mensagem em PT', async () => {
+    preview = prod();
+    emitFn.mockRejectedValue(new NfseFunctionError({ code: 'legacy_mark_confirmation_required' }, 409));
+    renderIt();
+    fireEvent.click(confirmBtn()!);
+    expect(await screen.findByText(/Confirme que esta parcela ainda não está coberta/)).toBeInTheDocument();
+  });
+});
