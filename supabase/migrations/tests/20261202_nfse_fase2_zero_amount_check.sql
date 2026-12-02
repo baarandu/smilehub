@@ -419,40 +419,11 @@ BEGIN
                 WHERE financial_transaction_id = v_same AND environment = 'production') THEN
     RAISE EXCEPTION 'FALHA 6b: recusa de produção consumiu número (% → %) ou gravou nota', v_seq_before, v_seq_after;
   END IF;
-  -- 6c) produção com emissor sem corte → NFSE_CUTOFF_NOT_SET (defesa em
-  --     profundidade: os triggers do emissor não deixam esse estado existir,
-  --     NFSE_CUTOFF_REQUIRED). Para simular, o guard fica desligado só para
-  --     este UPDATE, dentro desta transação (que termina em ROLLBACK).
-  ALTER TABLE public.nfse_issuers DISABLE TRIGGER nfse_issuers_status_guard;
-  UPDATE public.nfse_issuers SET app_emission_start_date = NULL WHERE id = v_issuer;
-  ALTER TABLE public.nfse_issuers ENABLE TRIGGER nfse_issuers_status_guard;
-  IF (SELECT status FROM public.nfse_issuers WHERE id = v_issuer) <> 'production'
-     OR (SELECT app_emission_start_date FROM public.nfse_issuers WHERE id = v_issuer) IS NOT NULL THEN
-    RAISE EXCEPTION 'FALHA interna do script: não simulou emissor de produção sem corte';
-  END IF;
-  v_blocks := public.nfse_payment_blocks(v_same_nocut, 'production');
-  IF v_blocks IS DISTINCT FROM ARRAY['cutoff_not_set'] THEN
-    RAISE EXCEPTION 'FALHA 6c: produção sem corte deveria dar {cutoff_not_set}, veio %', v_blocks;
-  END IF;
-  v_err := NULL;
-  BEGIN
-    PERFORM public.nfse_reserve_dps(v_issuer, 'production', v_same_nocut, v_city, v_doc_type, v_doc, '1', current_date);
-  EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
-  END;
-  IF v_err IS NULL OR v_err NOT LIKE 'NFSE_CUTOFF_NOT_SET%' THEN
-    RAISE EXCEPTION 'FALHA 6c: produção sem corte — esperado NFSE_CUTOFF_NOT_SET, veio %', COALESCE(v_err, 'sucesso');
-  END IF;
-  SELECT COALESCE((SELECT last_number FROM public.nfse_dps_sequences
-                   WHERE document_type = v_doc_type AND document = v_doc
-                     AND environment = 'production' AND series = '00001'), 0) INTO v_seq_after;
-  IF v_seq_after <> v_seq_before THEN
-    RAISE EXCEPTION 'FALHA 6c: recusa de produção consumiu número (% → %)', v_seq_before, v_seq_after;
-  END IF;
-  -- e o mesmo emissor em teste continua aceitando (sem corte, teste não bloqueia)
-  v_blocks := public.nfse_payment_blocks(v_same_nocut, 'test');
-  IF cardinality(v_blocks) <> 0 THEN
-    RAISE EXCEPTION 'FALHA 6c: teste com emissor sem corte bloqueou: %', v_blocks;
-  END IF;
+  -- 6c) produção com emissor sem corte → NFSE_CUTOFF_NOT_SET: estado que os
+  --     triggers do emissor não deixam existir; simulá-lo exige desligar o
+  --     guard, então esse caso fica só em
+  --     tests/20261202_nfse_fase2_zero_amount_check_descartavel.sql
+  --     (Postgres descartável, nunca em produção).
 END
 $check$;
 

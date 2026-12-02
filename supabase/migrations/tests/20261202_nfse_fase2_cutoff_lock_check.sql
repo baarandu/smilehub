@@ -188,6 +188,7 @@ BEGIN
 END
 $check$;
 
-SELECT 'NFS-e cutoff lock check OK' AS resultado;
-
 ROLLBACK;
+
+-- Linha visível no SQL Editor; se o bloco acima falhar, nada depois dele roda.
+SELECT 'NFS-e cutoff lock check OK' AS resultado;

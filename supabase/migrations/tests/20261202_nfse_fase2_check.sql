@@ -326,9 +326,9 @@ BEGIN
   -- corte — só em PRODUÇÃO desde a revisão final (I3, decisão de 02/12/2026:
   -- em teste o corte não vale; ver tests/20261202_nfse_fase2_zero_amount_check.sql).
   -- Produção simulada num subbloco desfeito no fim (chave ligada + emissor em
-  -- production; o guard do emissor desligado só para pô-lo em produção sem
-  -- corte, estado que os triggers não deixam existir). Vale rodando este
-  -- check logo depois da sua migration ou depois de todas.
+  -- production, com as proteções LIGADAS). O caso "produção sem corte →
+  -- NFSE_CUTOFF_NOT_SET" exige desligar o guard e fica só em
+  -- tests/20261202_nfse_fase2_check_descartavel.sql (Postgres descartável).
   -- ----------------------------------------------------------
   v_err := NULL;
   v_err_prod := NULL;
@@ -339,11 +339,10 @@ BEGIN
       PERFORM public.nfse_reserve_dps(v_issuer, 'production', v_ft_before, v_city, v_doc_type, v_doc, '1', current_date);
     EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
     END;
-    ALTER TABLE public.nfse_issuers DISABLE TRIGGER nfse_issuers_status_guard;
-    UPDATE public.nfse_issuers SET app_emission_start_date = NULL WHERE id = v_issuer;
-    ALTER TABLE public.nfse_issuers ENABLE TRIGGER nfse_issuers_status_guard;
+    -- com as proteções ligadas, tirar o corte de um emissor em produção é recusado
     BEGIN
-      PERFORM public.nfse_reserve_dps(v_issuer, 'production', v_ft_nocut, v_city, v_doc_type, v_doc, '1', current_date);
+      UPDATE public.nfse_issuers SET app_emission_start_date = NULL WHERE id = v_issuer;
+      v_err_prod := 'sucesso';
     EXCEPTION WHEN OTHERS THEN v_err_prod := SQLERRM;
     END;
     RAISE EXCEPTION 'CHECK_SIMULACAO_DESFEITA';
@@ -353,8 +352,8 @@ BEGIN
   IF v_err IS NULL OR v_err NOT LIKE 'NFSE_BEFORE_CUTOFF%' THEN
     RAISE EXCEPTION 'FALHA corte: esperado NFSE_BEFORE_CUTOFF, veio %', COALESCE(v_err, 'sucesso');
   END IF;
-  IF v_err_prod IS NULL OR v_err_prod NOT LIKE 'NFSE_CUTOFF_NOT_SET%' THEN
-    RAISE EXCEPTION 'FALHA corte: emissor sem data — esperado NFSE_CUTOFF_NOT_SET, veio %', COALESCE(v_err_prod, 'sucesso');
+  IF v_err_prod IS NULL OR v_err_prod NOT LIKE 'NFSE_CUTOFF_REQUIRED%' THEN
+    RAISE EXCEPTION 'FALHA corte: tirar o corte de emissor em produção — esperado NFSE_CUTOFF_REQUIRED, veio %', COALESCE(v_err_prod, 'sucesso');
   END IF;
   IF (SELECT status FROM public.nfse_issuers WHERE id = v_issuer) = 'production'
      OR (SELECT app_emission_start_date FROM public.nfse_issuers WHERE id = v_issuer) IS DISTINCT FROM DATE '2020-01-01'

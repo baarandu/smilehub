@@ -252,7 +252,8 @@ BEGIN
       (1, 'sem data',           v_ft_nodate,        'payment_date_missing', 'test'),
       (1, 'credito sem data',   v_ft_credit_nodate, 'payment_date_missing', 'test'),
       (1, 'parcela irma',       v_ft_sib_b,         '',                     'test'),
-      (2, 'sem corte',          v_ft_nocut,         'cutoff_not_set',       'production'),
+      -- 'sem corte' em produção (cutoff_not_set) exige desligar o guard do
+      -- emissor: só em tests/20261202_nfse_fase2_blocks_check_descartavel.sql
       (2, 'despesa sem corte',  v_ft_expense,       'not_income',           'test'),
       (2, 'idem. sem corte',    v_ft_idem,          'active_note',          'test')
     ) AS c(phase, name, ft, expected, env)
@@ -275,9 +276,7 @@ BEGIN
       IF v_case.env = 'production' THEN
         -- produção simulada (desfeita pelo RAISE no fim do subbloco)
         UPDATE public.nfse_runtime_flags SET enabled = true WHERE key = 'production_emission';
-        ALTER TABLE public.nfse_issuers DISABLE TRIGGER nfse_issuers_status_guard;
         UPDATE public.nfse_issuers SET status = 'production' WHERE id = v_issuer;
-        ALTER TABLE public.nfse_issuers ENABLE TRIGGER nfse_issuers_status_guard;
       END IF;
       BEGIN
         SELECT * INTO v_r FROM public.nfse_reserve_dps(v_issuer, v_case.env, v_case.ft, v_city, v_doc_type, v_doc, '1',
@@ -308,7 +307,7 @@ BEGIN
       RAISE EXCEPTION 'FALHA "%": reserva devolveu outra nota', v_case.name;
     END IF;
   END LOOP;
-  IF v_cases < 13 THEN
+  IF v_cases < 12 THEN
     RAISE NOTICE 'AVISO: % casos rodados (algum pulado)', v_cases;
   END IF;
 
