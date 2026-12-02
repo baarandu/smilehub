@@ -2,7 +2,7 @@
 // Lógica com dependências injetáveis; index.ts só liga serve + CORS.
 // Nunca devolve nem loga PEM ou mensagem de exceção.
 import { createLogger } from "../_shared/logger.ts";
-import { friendlyMessage } from "../_shared/nfse/errors.ts";
+import { displayMessage, friendlyMessage } from "../_shared/nfse/errors.ts";
 import type { NfseClient } from "../_shared/nfse/client.ts";
 import { auditMeta, certExpired } from "../_shared/nfse/guards.ts";
 import { dpsId } from "../_shared/nfse/dps.ts";
@@ -112,7 +112,7 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       audit("rejected");
       return json(400, {
         code: "verify_rejected",
-        codes: r.codes.map((c) => ({ code: c.code, message: friendlyMessage(c.code) })),
+        codes: r.codes.map((c) => ({ code: c.code, message: displayMessage(c) })),
       });
     }
     audit("unavailable");

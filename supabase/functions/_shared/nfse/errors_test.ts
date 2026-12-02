@@ -1,5 +1,5 @@
 import { assertEquals } from '@std/assert';
-import { friendlyMessage, parseErrorBody } from './errors.ts';
+import { displayMessage, friendlyMessage, parseErrorBody } from './errors.ts';
 
 Deno.test('friendlyMessage: certificado E1200-E1209', () => {
   for (let i = 1200; i <= 1209; i++) {
@@ -26,4 +26,16 @@ Deno.test('parseErrorBody: nunca lança', () => {
   for (const b of [null, undefined, 'x', 42, [], {}, { erros: 'x' }, { erros: [null, 1] }, { erro: null }]) {
     assertEquals(parseErrorBody(b), []);
   }
+});
+
+Deno.test('parseErrorBody junta Descricao e Complemento', () => {
+  const c = parseErrorBody({ erros: [{ Codigo: 'E1235', Descricao: 'Falha no esquema XML', Complemento: "O elemento 'xyz' é inválido" }] });
+  assertEquals(c, [{ code: 'E1235', message: "Falha no esquema XML — O elemento 'xyz' é inválido" }]);
+});
+
+Deno.test('displayMessage: amigável quando mapeado; senão o texto do governo (limpo, ≤ 500); senão genérico', () => {
+  assertEquals(displayMessage({ code: 'E1282', message: 'x' }), friendlyMessage('E1282'));
+  assertEquals(displayMessage({ code: 'E1235', message: 'Falha\u0000 no\nesquema' }), 'E1235: Falha no esquema');
+  assertEquals(displayMessage({ code: 'E1235', message: 'a'.repeat(900) }).length <= 500, true);
+  assertEquals(displayMessage({ code: 'E9999', message: '' }), 'Erro E9999 retornado pela Receita/Prefeitura');
 });

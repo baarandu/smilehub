@@ -13,13 +13,27 @@ export function friendlyMessage(code: string): string {
   return FRIENDLY[code] ?? `Erro ${code} retornado pela Receita/Prefeitura`;
 }
 
+/**
+ * Texto para o usuário: o amigável quando o código é conhecido; senão a descrição do próprio governo
+ * (sem caracteres de controle, ≤ 500); senão o genérico.
+ */
+export function displayMessage(c: ErrorCode): string {
+  if (FRIENDLY[c.code]) return FRIENDLY[c.code];
+  // deno-lint-ignore no-control-regex
+  const t = (c.message ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!t) return friendlyMessage(c.code);
+  return `${c.code}: ${t}`.slice(0, 500);
+}
+
 function toCode(o: unknown): ErrorCode | null {
   if (!o || typeof o !== 'object') return null;
   const r = o as Record<string, unknown>;
   const code = r.Codigo ?? r.codigo;
   if (code === undefined || code === null || code === '') return null;
-  const msg = r.Descricao ?? r.descricao;
-  return { code: String(code), message: typeof msg === 'string' ? msg : '' };
+  const desc = r.Descricao ?? r.descricao;
+  const comp = r.Complemento ?? r.complemento;
+  const parts = [desc, comp].filter((x): x is string => typeof x === 'string' && x.trim() !== '');
+  return { code: String(code), message: parts.join(' — ') };
 }
 
 /** Parse defensivo: nunca lança; devolve [] se não reconhecer. */

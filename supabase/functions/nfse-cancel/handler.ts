@@ -2,7 +2,7 @@
 // Lógica com dependências injetáveis; index.ts só liga serve + CORS.
 // Nunca devolve nem loga XML, PEM, corpo de resposta ou mensagem de exceção.
 import { createLogger } from "../_shared/logger.ts";
-import { friendlyMessage } from "../_shared/nfse/errors.ts";
+import { displayMessage, friendlyMessage } from "../_shared/nfse/errors.ts";
 import type { ApiResult, NfseClient } from "../_shared/nfse/client.ts";
 import { auditMeta, certExpired } from "../_shared/nfse/guards.ts";
 import { buildCancelEventXml, EventoInputError, validJustificativa } from "../_shared/nfse/evento.ts";
@@ -154,7 +154,7 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
       audit("rejected", r);
       return json(400, {
         code: "cancel_rejected",
-        codes: r.codes.map((c) => ({ code: c.code, message: friendlyMessage(c.code) })),
+        codes: r.codes.map((c) => ({ code: c.code, message: displayMessage(c) })),
       });
     }
     // unavailable | timeout | network | uncertain: o governo não confirmou. A nota NUNCA vira canceled sem

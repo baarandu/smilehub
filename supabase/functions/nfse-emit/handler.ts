@@ -2,7 +2,7 @@
 // Lógica com dependências injetáveis; index.ts só liga serve + CORS.
 // Nunca devolve nem loga XML, PEM, corpo de resposta ou mensagem de exceção.
 import { createLogger } from "../_shared/logger.ts";
-import { friendlyMessage } from "../_shared/nfse/errors.ts";
+import { displayMessage, friendlyMessage } from "../_shared/nfse/errors.ts";
 import type { ApiResult, NfseClient } from "../_shared/nfse/client.ts";
 import { auditMeta, certExpired } from "../_shared/nfse/guards.ts";
 import { buildDpsXml, type DpsInput, DpsInputError } from "../_shared/nfse/dps.ts";
@@ -313,7 +313,7 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
     }
 
     if (r.kind === "rejected") {
-      const codes = r.codes.map((c) => ({ code: c.code, message: friendlyMessage(c.code) }));
+      const codes = r.codes.map((c) => ({ code: c.code, message: displayMessage(c) }));
       const first = codes[0] ?? { code: `HTTP_${r.status}`, message: friendlyMessage(`HTTP_${r.status}`) };
       if (!(await upload(`${base}/rejected/${dpsIdStr}.xml`, dpsXml))) {
         log.warn("falha ao guardar DPS rejeitada", { document_id: documentId });
