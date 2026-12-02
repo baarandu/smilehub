@@ -3,6 +3,7 @@ import type { Budget, BudgetInsert, BudgetUpdate, BudgetItem, BudgetItemInsert, 
 import { calculateBudgetStatus, getToothNetValue } from '@/utils/budgetUtils';
 import { getClinicContext } from './clinicContext';
 import { logger } from '@/utils/logger';
+import { checkPaymentsNfse, NfseActiveNoteError, toNfseDeleteError } from './nfsePaymentGuard';
 
 const MAX_ITEM_VALUE_CENTS = 10_000_000; // R$ 100.000,00
 
@@ -263,12 +264,13 @@ export const budgetsService = {
 
     // O que a exclusão definitiva vai levar junto — usado no diálogo de
     // confirmação da lixeira para o usuário saber o impacto antes de apagar.
-    async getHardDeleteImpact(id: string): Promise<{ txCount: number; txTotal: number; nfseCount: number }> {
+    // txIds: receitas do orçamento, para conferir as notas fiscais antes.
+    async getHardDeleteImpact(id: string): Promise<{ txCount: number; txTotal: number; nfseCount: number; txIds: string[] }> {
         const { clinicId } = await getClinicContext();
         const [txRes, nfseRes] = await Promise.all([
             supabase
                 .from('financial_transactions')
-                .select('amount')
+                .select('id, amount')
                 .eq('clinic_id', clinicId)
                 .eq('type', 'income')
                 .eq('related_entity_id', id),
@@ -284,49 +286,37 @@ export const budgetsService = {
             txCount: txs.length,
             txTotal: txs.reduce((s, t: any) => s + Number(t.amount || 0), 0),
             nfseCount: nfseRes.count || 0,
+            txIds: txs.map((t: any) => t.id as string),
         };
     },
 
     // Exclusão DEFINITIVA (apaga de vez; dispara o CASCADE das parcelas).
     // Usada apenas pelo "excluir definitivamente" dentro da lixeira.
+    // Marcações "emitida fora do sistema" do orçamento, receitas, itens e o
+    // orçamento saem numa transação só no servidor (hard_delete_budget, migration
+    // 20261202_nfse_fase2_delete_group.sql): receita com nota do app ativa barra
+    // tudo — antes o erro da exclusão das receitas era ignorado e o orçamento
+    // sumia deixando pagamento órfão. Notas reais anexadas (com XML/PDF) ficam.
     async hardDelete(id: string): Promise<void> {
         const { clinicId } = await getClinicContext();
 
-        // Receitas lançadas pelos pagamentos deste orçamento: sem ele viram
-        // receita órfã, presa para sempre em "pagamentos sem nota" na aba
-        // Notas Fiscais. Excluir de vez = esses pagamentos não valem.
-        await supabase
+        const { data: incomes, error: incomesError } = await supabase
             .from('financial_transactions')
-            .delete()
+            .select('id')
             .eq('clinic_id', clinicId)
             .eq('type', 'income')
             .eq('related_entity_id', id);
+        if (incomesError) throw incomesError;
 
-        // Marcações "nota fiscal emitida" são por item do orçamento e perdem o
-        // sentido sem ele (a FK só anularia o budget_id, deixando a marcação
-        // órfã). Notas reais anexadas (com XML/PDF) são preservadas.
-        await supabase
-            .from('nfse_documents')
-            .delete()
-            .eq('clinic_id', clinicId)
-            .eq('budget_id', id)
-            .eq('issued_externally', true);
+        const { blocking } = await checkPaymentsNfse((incomes || []).map((t: any) => t.id as string));
+        if (blocking.length > 0) throw new NfseActiveNoteError(undefined, blocking);
 
-        await supabase
-            .from('budget_items')
-            .delete()
-            .eq('budget_id', id);
-
-        const { data: deleted, error } = await supabase
-            .from('budgets')
-            .delete()
-            .eq('id', id)
-            .eq('clinic_id', clinicId)
-            .select('id');
-
-        if (error) throw error;
-        if (!deleted || deleted.length === 0) {
-            throw new Error('Não foi possível excluir o orçamento. Verifique se você tem permissão.');
+        const { error } = await (supabase as any).rpc('hard_delete_budget', { p_budget_id: id });
+        if (error) {
+            if (String(error.message || '').startsWith('BUDGET_NOT_DELETED')) {
+                throw new Error('Não foi possível excluir o orçamento. Verifique se você tem permissão.');
+            }
+            throw toNfseDeleteError(error);
         }
     },
 

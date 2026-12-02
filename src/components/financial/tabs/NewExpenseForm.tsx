@@ -16,6 +16,7 @@ import { Loader2, Calendar as CalendarIcon, CreditCard, Layers, Repeat, Papercli
 import { financialService } from '@/services/financial';
 import { useConfirmDialog } from '@/hooks/useConfirmDialog';
 import { toast } from 'sonner';
+import { nfseDeleteErrorMessage } from '@/services/nfsePaymentGuard';
 import {
     EXPENSE_CATEGORIES,
     PAYMENT_METHODS,
@@ -264,7 +265,7 @@ export function NewExpenseForm({ onSuccess, transactionToEdit }: NewExpenseFormP
             }
         } catch (error) {
             console.error(error);
-            toast.error('Erro ao salvar despesa');
+            toast.error(nfseDeleteErrorMessage(error, 'Erro ao salvar despesa'));
         } finally {
             setLoading(false);
         }

@@ -2,6 +2,7 @@ import { supabase } from '@/lib/supabase';
 import { Patient, PatientInsert, PatientUpdate, PatientFormData } from '@/types/database';
 import { sanitizeForDisplay } from '@/utils/security';
 import { getClinicContext, getClinicContextSafe } from './clinicContext';
+import { NFSE_PATIENT_DELETE_MESSAGE, toNfseDeleteError } from './nfsePaymentGuard';
 
 /** Remove accents, collapse whitespace, lowercase — for duplicate comparison */
 function normalizeName(name: string): string {
@@ -272,7 +273,9 @@ export async function deletePatient(id: string): Promise<void> {
     p_user_id: user.id,
   });
 
-  if (error) throw error;
+  // Exclusão que chegue a apagar pagamento com nota do app ativa é barrada no
+  // banco (NFSE_ACTIVE_NOTE): mensagem própria da exclusão de paciente.
+  if (error) throw toNfseDeleteError(error, NFSE_PATIENT_DELETE_MESSAGE);
 }
 
 export async function searchPatients(query: string, clinicId?: string): Promise<Patient[]> {

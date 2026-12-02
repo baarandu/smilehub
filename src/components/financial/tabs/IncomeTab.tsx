@@ -48,6 +48,7 @@ import { locationsService, normalizeName, Location } from '@/services/locations'
 import { useClinic } from '@/contexts/ClinicContext';
 import { useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
+import { checkPaymentsNfse, nfseBlockingMessage, nfseDeleteErrorMessage, NFSE_EXTERNAL_DELETE_WARNING, type PaymentsNfseCheck } from '@/services/nfsePaymentGuard';
 import {
     PAYMENT_METHODS,
     PaymentMethod,
@@ -126,13 +127,26 @@ export function IncomeTab({ transactions, loading, onRefresh }: IncomeTabProps) 
     // Parcelas do mesmo pagamento que serão excluídas junto (null = carregando)
     const [installmentGroup, setInstallmentGroup] = useState<Array<{ id: string; date: string; amount: number }> | null>(null);
 
+    // Notas fiscais do grupo inteiro (null = carregando): nota do app ativa impede
+    // excluir; marcação "emitida fora do sistema" só avisa.
+    const [deleteNfseCheck, setDeleteNfseCheck] = useState<PaymentsNfseCheck | null>(null);
+
     useEffect(() => {
         if (!confirmDeleteOpen || !selectedTransaction) return;
         let cancelled = false;
+        const txId = selectedTransaction.id;
         setInstallmentGroup(null);
-        financialService.getInstallmentGroup(selectedTransaction.id)
-            .then(group => { if (!cancelled) setInstallmentGroup(group); })
-            .catch(() => { if (!cancelled) setInstallmentGroup([]); });
+        setDeleteNfseCheck(null);
+        financialService.getInstallmentGroup(txId)
+            .catch(() => [] as Array<{ id: string; date: string; amount: number }>)
+            .then(group => {
+                if (cancelled) return;
+                setInstallmentGroup(group);
+                return checkPaymentsNfse(group.length ? group.map(t => t.id) : [txId])
+                    // sem a checagem prévia o servidor ainda barra (NFSE_ACTIVE_NOTE)
+                    .catch((): PaymentsNfseCheck => ({ blocking: [], externalWarnings: [] }))
+                    .then(check => { if (!cancelled) setDeleteNfseCheck(check); });
+            });
         return () => { cancelled = true; };
     }, [confirmDeleteOpen, selectedTransaction]);
     const [newIncomeOpen, setNewIncomeOpen] = useState(false);
@@ -1023,6 +1037,18 @@ export function IncomeTab({ transactions, loading, onRefresh }: IncomeTabProps) 
                                 <p className="text-lg font-bold text-red-600">{formatCurrency(selectedTransaction.amount)}</p>
                             </div>
                         )}
+                        {deleteNfseCheck && deleteNfseCheck.blocking.length > 0 && (
+                            <div className="p-3 bg-red-50 rounded-lg border border-red-200" data-testid="delete-nfse-blocking">
+                                <p className="text-sm font-medium text-red-700">
+                                    {nfseBlockingMessage(deleteNfseCheck.blocking)}
+                                </p>
+                            </div>
+                        )}
+                        {deleteNfseCheck && deleteNfseCheck.blocking.length === 0 && deleteNfseCheck.externalWarnings.length > 0 && (
+                            <div className="p-3 bg-amber-50 rounded-lg border border-amber-200" data-testid="delete-nfse-external">
+                                <p className="text-sm font-medium text-amber-800">{NFSE_EXTERNAL_DELETE_WARNING}</p>
+                            </div>
+                        )}
                         {installmentGroup && installmentGroup.length > 1 && (
                             <div className="p-3 bg-amber-50 rounded-lg border border-amber-200 space-y-1">
                                 <p className="text-sm font-medium text-amber-800">
@@ -1084,12 +1110,12 @@ export function IncomeTab({ transactions, loading, onRefresh }: IncomeTabProps) 
                                     onRefresh?.();
                                 } catch (error) {
                                     console.error('Error deleting:', error);
-                                    alert('Erro ao excluir receita');
+                                    alert(nfseDeleteErrorMessage(error, 'Erro ao excluir receita'));
                                 } finally {
                                     setDeleting(false);
                                 }
                             }}
-                            disabled={deleting || installmentGroup === null}
+                            disabled={deleting || installmentGroup === null || deleteNfseCheck === null || deleteNfseCheck.blocking.length > 0}
                             className="gap-2"
                         >
                             {deleting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}

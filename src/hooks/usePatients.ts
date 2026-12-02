@@ -9,6 +9,7 @@ import {
 } from '@/services/patients';
 import type { PatientFormData, Patient } from '@/types/database';
 import { toast } from 'sonner';
+import { nfseDeleteErrorMessage } from '@/services/nfsePaymentGuard';
 import { useClinic } from '@/contexts/ClinicContext';
 
 export function usePatients() {
@@ -92,7 +93,7 @@ export function useDeletePatient() {
       queryClient.invalidateQueries({ queryKey: ['patients'] });
     },
     onError: (error) => {
-      toast.error('Erro ao excluir. Tente novamente.');
+      toast.error(nfseDeleteErrorMessage(error, 'Erro ao excluir. Tente novamente.'));
       console.error(error);
     },
   });

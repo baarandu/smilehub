@@ -5,6 +5,7 @@ import { getToothDisplayName, type ToothEntry } from '@/utils/budgetUtils';
 import { logger } from '@/utils/logger';
 import { toLocalDateString } from '@/utils/formatters';
 import { parseInstallmentSuffix, findInstallmentGroup } from '@/utils/installmentGroup';
+import { checkPaymentsNfse, NfseActiveNoteError, toNfseDeleteError } from './nfsePaymentGuard';
 
 export const financialService = {
     /**
@@ -305,181 +306,39 @@ export const financialService = {
             .delete()
             .eq('id', id);
 
-        if (error) throw error;
+        if (error) throw toNfseDeleteError(error);
     },
 
+    // Uma instrução só: o trigger NFSE_ACTIVE_NOTE em qualquer linha desfaz tudo.
     async deleteRecurrence(recurrenceId: string): Promise<void> {
         const { error } = await supabase
             .from('financial_transactions')
             .delete()
             .eq('recurrence_id', recurrenceId);
 
-        if (error) throw error;
+        if (error) throw toNfseDeleteError(error);
     },
 
-    // Delete income and revert linked budget tooth to approved status
+    /**
+     * Exclui a receita — e todas as parcelas do mesmo pagamento (fdf5d70) — e
+     * reverte o orçamento (dente pago / recebível do pagamento dividido) e o caso
+     * ortodôntico. Tudo numa transação no servidor (delete_income_group, migration
+     * 20261202_nfse_fase2_delete_group.sql): se qualquer parcela tiver nota do app
+     * ativa, nada é apagado nem revertido. Antes de chamar, confere as notas do
+     * grupo inteiro para a tela recusar sem tentar.
+     */
     async deleteIncomeAndRevertBudget(transactionId: string, orthoAction: 'delete' | 'pause' | 'keep' = 'delete'): Promise<void> {
-        const { clinicId } = await getClinicContext();
+        const group = await financialService.getInstallmentGroup(transactionId);
+        const ids = group.length ? group.map(t => t.id) : [transactionId];
 
-        // 1. Get the transaction to find the linked budget
-        const { data: transaction, error: fetchError } = await supabase
-            .from('financial_transactions')
-            .select('*')
-            .eq('id', transactionId)
-            .eq('clinic_id', clinicId)
-            .single();
+        const { blocking } = await checkPaymentsNfse(ids);
+        if (blocking.length > 0) throw new NfseActiveNoteError(undefined, blocking);
 
-        if (fetchError) throw fetchError;
-        if (!transaction) throw new Error('Transaction not found');
-
-        const txn = transaction;
-
-        // 1b. If this income came from a split-payment parcela, revert that parcela to
-        // pending and re-sync the tooth from the receivables. Without this the parcela
-        // stays 'confirmed' and the patient ledger keeps counting money that no longer
-        // exists in Financeiro. This replaces the fragile description-based revert below.
-        const { data: linkedReceivable } = await supabase
-            .from('payment_receivables')
-            .select('id, split_group_id, budget_id, tooth_index')
-            .eq('financial_transaction_id', transactionId)
-            .eq('clinic_id', clinicId)
-            .maybeSingle();
-
-        let handledBySplit = false;
-        if (linkedReceivable) {
-            handledBySplit = true;
-            const lr = linkedReceivable as any;
-            await supabase
-                .from('payment_receivables')
-                .update({ status: 'pending', confirmed_at: null, confirmed_by: null, financial_transaction_id: null })
-                .eq('id', lr.id);
-
-            // Re-sync the tooth's splitPayments + status from the (now reverted) receivables.
-            const { receivablesService } = await import('./receivables');
-            await receivablesService._syncBudgetToothStatus(lr.split_group_id, lr.budget_id, lr.tooth_index);
-        }
-
-        // 2. If there's a linked budget (related_entity_id), revert the specific tooth status
-        if (!handledBySplit && txn.related_entity_id) {
-            const budgetId = txn.related_entity_id;
-
-            // Get the budget
-            const { data: budget, error: budgetError } = await supabase
-                .from('budgets')
-                .select('notes, status')
-                .eq('id', budgetId)
-                .single();
-
-            const budgetData = budget;
-
-            if (!budgetError && budgetData && budgetData.notes) {
-                try {
-                    const parsed = JSON.parse(budgetData.notes);
-                    if (parsed.teeth && Array.isArray(parsed.teeth)) {
-                        // Extract tooth identifier from transaction description
-                        // Format: "Treatment1, Treatment2 (PaymentMethod) - Dente XX" or "... - Arcada Superior"
-                        const description = txn.description || '';
-
-                        // Helper to get display name for matching
-                        const getToothDisplayName = (tooth: string): string => {
-                            if (tooth === 'ARC_SUP') return 'Arcada Superior';
-                            if (tooth === 'ARC_INF') return 'Arcada Inferior';
-                            if (tooth === 'ARC_AMBAS') return 'Ambas Arcadas';
-                            if (tooth.includes('Arcada')) return tooth;
-                            return `Dente ${tooth}`;
-                        };
-
-                        let changed = false;
-                        parsed.teeth = parsed.teeth.map((tooth: any) => {
-                            // Only process paid/completed items
-                            if (tooth.status !== 'paid' && tooth.status !== 'completed') {
-                                return tooth;
-                            }
-
-                            // Check if this tooth matches the transaction description
-                            const toothName = getToothDisplayName(tooth.tooth);
-                            const treatments = tooth.treatments?.join(', ') || '';
-
-                            // Match by tooth name in description
-                            const toothMatches = description.includes(toothName);
-                            // Also verify treatments match (for cases with same tooth, different treatments)
-                            const treatmentsMatch = treatments && description.includes(treatments);
-
-                            if (toothMatches && treatmentsMatch) {
-                                changed = true;
-                                // Revert to 'pending'
-                                return { ...tooth, status: 'pending' };
-                            }
-                            return tooth;
-                        });
-
-                        if (changed) {
-                            // Recalculate budget status
-                            const allPaid = parsed.teeth.every((t: any) => t.status === 'paid' || t.status === 'completed');
-                            const hasApprovedOrPaid = parsed.teeth.some((t: any) =>
-                                t.status === 'approved' || t.status === 'paid' || t.status === 'completed'
-                            );
-                            const newStatus = allPaid ? 'completed' : (hasApprovedOrPaid ? 'approved' : 'pending');
-
-                            await supabase
-                                .from('budgets')
-                                .update({
-                                    notes: JSON.stringify(parsed),
-                                    status: newStatus
-                                })
-                                .eq('id', budgetId);
-                        }
-                    }
-                } catch (e) {
-                    logger.error('Error parsing budget notes:', e);
-                }
-            }
-        }
-
-        // 3. If the reverted tooth has orthodontic treatment, handle the linked ortho case
-        if (txn.related_entity_id && orthoAction !== 'keep') {
-            const ORTHO_TREATMENTS = ['Aparelho Ortodôntico', 'Aparelho ortopédico'];
-            const description = txn.description || '';
-            const hasOrtho = ORTHO_TREATMENTS.some(t => description.includes(t));
-
-            if (hasOrtho) {
-                const { data: orthoCase } = await supabase
-                    .from('orthodontic_cases')
-                    .select('id')
-                    .eq('budget_id', txn.related_entity_id)
-                    .maybeSingle();
-
-                if (orthoCase) {
-                    if (orthoAction === 'delete') {
-                        await supabase
-                            .from('orthodontic_cases')
-                            .delete()
-                            .eq('id', orthoCase.id);
-                    } else if (orthoAction === 'pause') {
-                        await supabase
-                            .from('orthodontic_cases')
-                            .update({ status: 'paused' })
-                            .eq('id', orthoCase.id);
-                    }
-                }
-            }
-        }
-
-        // 4. Delete the transaction — and, if it is one parcela of a card installment
-        // payment, every parcela of that payment. Step 2 reverts the whole tooth to
-        // pending, so leaving the other parcelas would keep orphan income in later months
-        // (and re-registering the payment would count it twice).
-        const idsToDelete = handledBySplit
-            ? [transactionId]
-            : (await financialService.getInstallmentGroup(transactionId)).map(t => t.id);
-
-        const { error: deleteError } = await supabase
-            .from('financial_transactions')
-            .delete()
-            .in('id', idsToDelete.length ? idsToDelete : [transactionId])
-            .eq('clinic_id', clinicId);
-
-        if (deleteError) throw deleteError;
+        const { error } = await (supabase as any).rpc('delete_income_group', {
+            p_transaction_id: transactionId,
+            p_ortho_action: orthoAction,
+        });
+        if (error) throw toNfseDeleteError(error);
     },
 
     /**

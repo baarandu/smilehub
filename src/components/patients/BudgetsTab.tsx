@@ -15,6 +15,7 @@ import { NewBudgetDialog } from './NewBudgetDialog';
 import { isProstheticTreatment, hasLabTreatment, getStatusLabel, getKanbanColumn } from '@/utils/prosthesis';
 import { useProstheticBudgetItems } from '@/hooks/useProstheticBudgetItems';
 import { MultiBudgetPdfDialog } from './budget/MultiBudgetPdfDialog';
+import { checkPaymentsNfse, nfseBlockingMessage, nfseDeleteErrorMessage, NFSE_EXTERNAL_DELETE_WARNING } from '@/services/nfsePaymentGuard';
 
 
 interface BudgetsTabProps {
@@ -108,8 +109,16 @@ export function BudgetsTab({ patientId, patientName, onNavigateToPayments }: Bud
 
     const handleHardDelete = async (id: string) => {
         let impactMsg = '';
+        let nfseWarning = '';
         try {
             const impact = await budgetsService.getHardDeleteImpact(id);
+            // Nota do app ativa numa receita do orçamento: nada é excluído
+            const nfse = await checkPaymentsNfse(impact.txIds);
+            if (nfse.blocking.length > 0) {
+                toast({ variant: "destructive", title: "Não é possível excluir", description: nfseBlockingMessage(nfse.blocking) });
+                return;
+            }
+            if (nfse.externalWarnings.length > 0) nfseWarning = ` ${NFSE_EXTERNAL_DELETE_WARNING}`;
             const parts: string[] = [];
             if (impact.txCount > 0) {
                 parts.push(`${impact.txCount} receita(s) no Financeiro (R$ ${impact.txTotal.toFixed(2).replace('.', ',')})`);
@@ -124,7 +133,7 @@ export function BudgetsTab({ patientId, patientName, onNavigateToPayments }: Bud
             // Sem o resumo de impacto, o aviso genérico abaixo ainda vale.
         }
         if (!await confirm({
-            description: `Excluir definitivamente este orçamento? Esta ação é IRREVERSÍVEL e também apaga as parcelas e recebimentos vinculados.${impactMsg} Não há backup para recuperar.`,
+            description: `Excluir definitivamente este orçamento? Esta ação é IRREVERSÍVEL e também apaga as parcelas e recebimentos vinculados.${impactMsg}${nfseWarning} Não há backup para recuperar.`,
             variant: 'destructive',
             confirmLabel: 'Excluir definitivamente',
         })) return;
@@ -134,7 +143,7 @@ export function BudgetsTab({ patientId, patientName, onNavigateToPayments }: Bud
             toast({ title: "Excluído", description: "Orçamento excluído definitivamente." });
         } catch (error) {
             console.error('Error hard-deleting budget:', error);
-            toast({ variant: "destructive", title: "Erro", description: "Não foi possível excluir o orçamento." });
+            toast({ variant: "destructive", title: "Erro", description: nfseDeleteErrorMessage(error, "Não foi possível excluir o orçamento.") });
         }
     };
 

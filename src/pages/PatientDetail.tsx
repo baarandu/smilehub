@@ -19,6 +19,7 @@ import {
 } from '@/components/patients';
 import { SignaturesPanel } from '@/components/patients/SignaturesPanel';
 import { PatientPlanCard } from '@/components/patients/PatientPlanCard';
+import { nfseDeleteErrorMessage } from '@/services/nfsePaymentGuard';
 
 export default function PatientDetail() {
   const { id } = useParams();
@@ -68,7 +69,7 @@ export default function PatientDetail() {
       navigate('/pacientes');
     } catch (error) {
       console.error('Error deleting patient:', error);
-      toast.error('Erro ao excluir paciente');
+      toast.error(nfseDeleteErrorMessage(error, 'Erro ao excluir paciente'));
     }
   };
 

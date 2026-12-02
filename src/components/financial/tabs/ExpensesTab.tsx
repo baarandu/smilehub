@@ -57,6 +57,7 @@ import { toast } from 'sonner';
 import { NewExpenseForm } from './NewExpenseForm'; // We'll create this form component next
 import { supabase } from '@/lib/supabase';
 import { FinancialInsights } from '../FinancialInsights';
+import { nfseDeleteErrorMessage } from '@/services/nfsePaymentGuard';
 
 interface ExpensesTabProps {
     transactions: Transaction[];
@@ -108,8 +109,8 @@ export function ExpensesTab({ transactions, loading, onRefresh }: ExpensesTabPro
             onRefresh?.();
             setDeleteId(null);
         },
-        onError: () => {
-            toast.error('Erro ao excluir despesa');
+        onError: (error) => {
+            toast.error(nfseDeleteErrorMessage(error, 'Erro ao excluir despesa'));
         }
     });
 
@@ -263,7 +264,7 @@ export function ExpensesTab({ transactions, loading, onRefresh }: ExpensesTabPro
             setSelectedExpense(null);
         } catch (error) {
             console.error('Error deleting expense:', error);
-            toast.error('Erro ao excluir despesa');
+            toast.error(nfseDeleteErrorMessage(error, 'Erro ao excluir despesa'));
         } finally {
             setDeleting(false);
         }
