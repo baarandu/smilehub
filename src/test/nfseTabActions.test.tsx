@@ -9,6 +9,9 @@ let issuer: { status: string; app_emission_start_date: string | null } | null = 
 let monthDocs: NfseDocumentWithRelations[] = [];
 let without: PaymentWithoutNfse[] = [];
 let candidates: NfseDocumentWithRelations[] = [];
+let env: 'test' | 'production' = 'production';
+let appMonth: NfseDocumentWithRelations[] = [];
+let paymentNotes: NfseDocumentWithRelations[] = [];
 const toastFn = vi.fn();
 const deleteFn = vi.fn();
 const updateFn = vi.fn();
@@ -28,10 +31,13 @@ vi.mock('@/hooks/useNfseDocuments', async () => {
     useDeleteNfse: () => ({ mutateAsync: (...a: unknown[]) => deleteFn(...a), isPending: false }),
     useCreateNfse: m,
     useNfseNeedingAction: () => ({
-      items: st.notesNeedingAction(candidates, new Date()),
-      rejectedByPayment: st.latestRejectedByPayment(candidates),
+      environment: env,
+      items: st.notesNeedingAction(candidates, new Date(), env),
       isLoading: false,
     }),
+    useNfseEmissionEnvironment: () => env,
+    useAppNotesByMonth: () => ({ data: appMonth }),
+    useNotesForPayments: () => ({ data: paymentNotes }),
     useRecoverNfse: m, useWithdrawNfse: m, useCancelAppNfse: m, useConfirmPortalCancelNfse: m,
     useNfsePreview: () => ({ data: undefined, isLoading: true, error: null }),
     useEmitNfse: m,
@@ -65,7 +71,7 @@ const renderTab = () => render(
 
 beforeEach(() => {
   roles = ['admin']; featureOn = true; issuer = { status: 'test_ok', app_emission_start_date: '2026-11-01' };
-  monthDocs = []; without = []; candidates = [];
+  monthDocs = []; without = []; candidates = []; env = 'production'; appMonth = []; paymentNotes = [];
   toastFn.mockReset(); deleteFn.mockReset(); updateFn.mockReset();
 });
 
@@ -101,6 +107,13 @@ describe('NfseAppNoteActions', () => {
     render(<NfseAppNoteActions doc={doc({ status: 'issued' })} now={now} />);
     expect(screen.queryByRole('button', { name: /^cancelar$/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /já cancelei no portal/i })).toBeNull();
+  });
+
+  it('cancelamento em verificação: Verificar e "Já cancelei no portal", sem 2º Cancelar', () => {
+    render(<NfseAppNoteActions doc={doc({ status: 'issued', cancel_requested_at: now.toISOString() })} now={now} />);
+    expect(screen.getByRole('button', { name: /^verificar$/i })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: /^cancelar$/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /já cancelei no portal/i })).toBeInTheDocument();
   });
 
   it('assistente vê "Verificar" mas não "Retirar da fila"; viewer não vê nada', () => {
@@ -146,12 +159,30 @@ describe('NfseTab: notas do mês', () => {
 
 describe('NfseTab: pagamentos sem NFS-e', () => {
   it("pagamento com nota rejeitada aparece em 'sem NFS-e' com o motivo", () => {
+    env = 'test';
     without = [pay()];
-    candidates = [doc({ status: 'rejected', environment: 'test', rejection_code: 'E0001', rejection_message: 'CPF do tomador inválido' })];
+    paymentNotes = [doc({ status: 'rejected', environment: 'test', rejection_code: 'E0001', rejection_message: 'CPF do tomador inválido' })];
     renderTab();
     const list = within(screen.getByTestId('nfse-without-list'));
     expect(list.getByText(/CPF do tomador inválido/)).toBeInTheDocument();
     expect(list.getByRole('button', { name: /^emitir$/i })).toBeEnabled();
+  });
+
+  it("rejeição de 31 dias: fora do alerta, pagamento continua em 'sem NFS-e' com o motivo", () => {
+    env = 'test';
+    const old = doc({
+      status: 'rejected', environment: 'test', created_at: ago(31 * 24 * H), rejection_message: 'Município não habilitado',
+    });
+    // a lista "sem NFS-e" vem do SQL (rejeitada não conta como nota): o pagamento está nela
+    without = [pay()];
+    candidates = [old];
+    paymentNotes = [old];
+    renderTab();
+    expect(screen.queryByRole('button', { name: /precisa.* de ação/i })).toBeNull();
+    const list = within(screen.getByTestId('nfse-without-list'));
+    expect(list.getByText(/Município não habilitado/)).toBeInTheDocument();
+    expect(list.getByRole('button', { name: /^emitir$/i })).toBeEnabled();
+    expect(screen.getByText('Sem nota').nextSibling).toHaveTextContent('1');
   });
 
   it('Emitir desabilitado com motivo antes da data de corte e sem data de corte', () => {
@@ -187,6 +218,44 @@ describe('NfseTab: pagamentos sem NFS-e', () => {
     renderTab();
     fireEvent.click(screen.getByRole('button', { name: /^emitir$/i }));
     expect(screen.getByText('Emitir NFS-e')).toBeInTheDocument();
+  });
+});
+
+describe('R18: notas de teste do sistema', () => {
+  it('nota de teste emitida aparece na seção de teste com Verificar/Cancelar', () => {
+    env = 'test';
+    appMonth = [
+      doc({ status: 'issued', environment: 'test', patient_name: null, payment_description: 'Limpeza Joana' } as never),
+      doc({ status: 'pending_check', environment: 'test', last_attempt_at: ago(3 * 60_000), financial_transaction_id: 'ft2' }),
+    ];
+    renderTab();
+    const sec = within(screen.getByTestId('nfse-test-notes'));
+    expect(sec.getByText('Notas emitidas pelo sistema — teste (sem validade fiscal)')).toBeInTheDocument();
+    expect(sec.getByText(/Emitida \(teste\)/)).toBeInTheDocument();
+    expect(sec.getByText(/Limpeza Joana/)).toBeInTheDocument();
+    expect(sec.getByRole('button', { name: /^cancelar$/i })).toBeInTheDocument();
+    expect(sec.getByRole('button', { name: /já cancelei no portal/i })).toBeInTheDocument();
+    expect(sec.getByRole('button', { name: /^verificar$/i })).toBeEnabled();
+    // lista/totais de produção seguem só produção
+    expect(screen.getByText(/Notas Fiscais do Mês \(0\)/)).toBeInTheDocument();
+  });
+
+  it('em produção a seção de teste não aparece', () => {
+    env = 'production';
+    appMonth = [doc({ status: 'issued', environment: 'test' })];
+    renderTab();
+    expect(screen.queryByTestId('nfse-test-notes')).toBeNull();
+  });
+
+  it('pagamento com nota de teste ativa mostra o status e não o Emitir', () => {
+    env = 'test';
+    without = [pay()];
+    paymentNotes = [doc({ status: 'queued', environment: 'test', queued_since: ago(H) })];
+    renderTab();
+    const list = within(screen.getByTestId('nfse-without-list'));
+    expect(list.getByText(/Na fila/)).toBeInTheDocument();
+    expect(list.getByRole('button', { name: /retirar da fila/i })).toBeInTheDocument();
+    expect(list.queryByRole('button', { name: /^emitir$/i })).toBeNull();
   });
 });
 

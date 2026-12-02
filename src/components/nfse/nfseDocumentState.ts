@@ -79,53 +79,57 @@ type ActionDoc = Pick<NfseDocument, 'id' | 'status' | 'issuer_id' | 'financial_t
   & Partial<Pick<NfseDocument, 'queued_since' | 'rejection_code' | 'rejection_message' | 'last_attempt_at' | 'next_attempt_at'>>;
 
 export type NfseActionReason = 'rejected' | 'queue_stale' | 'queue_error' | 'pending_check_stale';
+export type NfseEnvironment = NfseDocument['environment'];
+
+/** Rejeição só alerta por 30 dias (sem coluna "dispensar"; depois disso só aparece no histórico). */
+export const REJECTION_ALERT_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Ambiente em que o servidor emite hoje: produção só com a chave ligada E o emissor em produção (resolveEnvironment). */
+export function emissionEnvironment(productionEnabled: boolean | undefined, issuerStatus: string | undefined): NfseEnvironment {
+  return productionEnabled === true && issuerStatus === 'production' ? 'production' : 'test';
+}
 
 /**
- * Por pagamento + ambiente: a última nota do APP rejeitada, quando nenhuma nota (de qualquer origem) está ativa
- * no mesmo pagamento/ambiente. Reemitida, retirada depois ou marcada como externa → sai.
+ * Por pagamento, no ambiente atual: a última nota do APP, se for rejeitada dentro de `windowMs` (padrão: a janela do
+ * ALERTA, 30 dias; o motivo na lista "sem NFS-e" passa Infinity — a janela nunca tira pagamento da lista)
+ * e nenhuma nota (de qualquer origem) estiver ativa no mesmo pagamento/ambiente. Reemitida, retirada depois,
+ * marcada como externa, pagamento excluído (financial_transaction_id nulo) ou de outro ambiente → sai.
  */
-export function latestRejectedByPayment<T extends ActionDoc>(docs: T[]): Map<string, T> {
+export function latestRejectedByPayment<T extends ActionDoc>(
+  docs: T[], now: Date, environment: NfseEnvironment, windowMs: number = REJECTION_ALERT_WINDOW_MS,
+): Map<string, T> {
   const groups = new Map<string, T[]>();
   for (const d of docs) {
-    if (!d.financial_transaction_id) continue;
-    const k = `${d.financial_transaction_id}|${d.environment}`;
-    const g = groups.get(k);
-    if (g) g.push(d); else groups.set(k, [d]);
+    if (!d.financial_transaction_id || d.environment !== environment) continue;
+    const g = groups.get(d.financial_transaction_id);
+    if (g) g.push(d); else groups.set(d.financial_transaction_id, [d]);
   }
   const out = new Map<string, T>();
-  for (const g of groups.values()) {
+  for (const [ft, g] of groups) {
     if (g.some(isActive)) continue;
     const latestApp = g
       .filter((d) => !!d.issuer_id)
       .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
     if (latestApp?.status !== 'rejected') continue;
-    const prev = out.get(latestApp.financial_transaction_id!);
-    // mesmo pagamento rejeitado em teste e em produção: mostra a mais recente
-    if (!prev || Date.parse(prev.created_at) < Date.parse(latestApp.created_at)) out.set(latestApp.financial_transaction_id!, latestApp);
+    if (now.getTime() - Date.parse(latestApp.created_at) > windowMs) continue;
+    out.set(ft, latestApp);
   }
   return out;
 }
 
 /**
- * Notas que precisam de alguém: (a) pagamento com a última nota do app rejeitada e sem nota ativa;
- * (b) na fila há mais de QUEUE_ALERT_MS; (c) na fila com erro gravado (ex.: certificado recusado);
- * (d) verificando há mais de PENDING_CHECK_ALERT_MS.
+ * Notas do ambiente atual que precisam de alguém: (a) pagamento com a última nota do app rejeitada (até 30 dias)
+ * e sem nota ativa; (b) na fila há mais de QUEUE_ALERT_MS; (c) na fila com erro gravado (ex.: certificado
+ * recusado); (d) verificando há mais de PENDING_CHECK_ALERT_MS. A idade de (d) conta de created_at: last_attempt_at
+ * muda a cada passada da recuperação; nota que veio da fila para a verificação já alerta (está presa há tempo).
  */
-export function notesNeedingAction<T extends ActionDoc>(docs: T[], now: Date): { doc: T; reasons: NfseActionReason[] }[] {
+export function notesNeedingAction<T extends ActionDoc>(
+  docs: T[], now: Date, environment: NfseEnvironment,
+): { doc: T; reasons: NfseActionReason[] }[] {
+  const rejected = new Set<T>(latestRejectedByPayment(docs, now, environment).values());
   const out: { doc: T; reasons: NfseActionReason[] }[] = [];
-  const rejected = new Set<T>();
-  const groups = new Map<string, T[]>();
   for (const d of docs) {
-    if (!d.financial_transaction_id) continue;
-    const k = `${d.financial_transaction_id}|${d.environment}`;
-    const g = groups.get(k);
-    if (g) g.push(d); else groups.set(k, [d]);
-  }
-  for (const g of groups.values()) {
-    const m = latestRejectedByPayment(g);
-    for (const d of m.values()) rejected.add(d);
-  }
-  for (const d of docs) {
+    if (d.environment !== environment) continue;
     const reasons: NfseActionReason[] = [];
     if (rejected.has(d)) reasons.push('rejected');
     if (d.status === 'queued') {

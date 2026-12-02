@@ -50,6 +50,9 @@ export interface NfseDocument {
 export interface NfseDocumentWithRelations extends NfseDocument {
   patient_name?: string | null;
   dentist_name?: string | null;
+  /** Só nas listas de notas do app: descrição/data do pagamento ligado. */
+  payment_description?: string | null;
+  payment_date?: string | null;
 }
 
 export interface NfseUploadInput {

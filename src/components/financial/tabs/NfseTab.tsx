@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef } from 'react';
+import { useState, useMemo } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -13,12 +13,14 @@ import {
 } from '@/components/ui/dropdown-menu';
 import {
   useNfseByMonth, usePaymentsWithoutNfse, useUpdateNfseStatus, useDeleteNfse, useCreateNfse, useNfseNeedingAction,
+  useAppNotesByMonth, useNotesForPayments,
 } from '@/hooks/useNfseDocuments';
 import { NfseUploadDialog } from '@/components/nfse/NfseUploadDialog';
-import { isCountedNote, isExistingNote, nfseOrigin, type NfseActionReason } from '@/components/nfse/nfseDocumentState';
+import { isActive, isCountedNote, isExistingNote, latestRejectedByPayment, nfseOrigin } from '@/components/nfse/nfseDocumentState';
 import { NfseStatusBadge } from '@/components/nfse/NfseStatusBadge';
 import { IssueNfseDialog } from '@/components/nfse/IssueNfseDialog';
 import { NfseAppNoteActions } from '@/components/nfse/NfseAppNoteActions';
+import { NfseNeedingActionBanner, NfseTestNotesSection, NoteProblem } from '@/components/nfse/NfseAppNotePanels';
 import { nfseErrorMessage, nfseRejectionText } from '@/components/nfse/nfseErrorMessages';
 import { canEmitNfse, EMIT_ISSUER_STATUSES } from '@/components/nfse/nfseRoles';
 import { useClinic } from '@/contexts/ClinicContext';
@@ -30,7 +32,7 @@ import { useToast } from '@/hooks/use-toast';
 import { useConfirmDialog } from '@/hooks/useConfirmDialog';
 import { useQuery } from '@tanstack/react-query';
 import { csvBlob } from '@/utils/csv';
-import type { NfseReportByDentist, NfseDocument, PaymentWithoutNfse } from '@/types/nfseDocument';
+import type { NfseReportByDentist, PaymentWithoutNfse } from '@/types/nfseDocument';
 
 interface NfseTabProps {
   year: number;
@@ -259,13 +261,6 @@ function NfseDentistReport({ year, month }: { year: number; month: number }) {
 
 // ── SECTION: Emissão pelo app / alerta "precisa de ação" ─────────────────────
 
-const REASON_TEXT: Record<NfseActionReason, string> = {
-  rejected: 'Rejeitada pelo governo e ainda não reemitida',
-  queue_stale: 'Na fila há mais de 24 h (governo fora do ar)',
-  queue_error: 'Na fila com erro',
-  pending_check_stale: 'Verificando há mais de 2 h: o pagamento continua travado',
-};
-
 /** Contagem do alerta para o cabeçalho da aba "Notas Fiscais" do Financeiro (some quando é zero). */
 export function NfseNeedingActionCount() {
   const { items } = useNfseNeedingAction();
@@ -295,13 +290,6 @@ function useEmitGate() {
   return { visible, blockFor };
 }
 
-/** Motivo da nota sob o selo: rejeitada ou presa na fila com erro (ex.: certificado recusado). */
-function NoteProblem({ doc }: { doc: Pick<NfseDocument, 'status' | 'rejection_code' | 'rejection_message'> }) {
-  if (!doc.rejection_code && !doc.rejection_message) return null;
-  if (doc.status !== 'rejected' && doc.status !== 'queued') return null;
-  return <p className="text-xs text-red-600 mt-0.5">{nfseRejectionText(doc)}</p>;
-}
-
 // ── SECTION: Lista de Notas do Mês (conteúdo original) ───────────────────────
 
 function NfseMonthList({ year, month }: { year: number; month: number }) {
@@ -318,10 +306,25 @@ function NfseMonthList({ year, month }: { year: number; month: number }) {
 
   const [uploadOpen, setUploadOpen] = useState(false);
   const [issueFor, setIssueFor] = useState<string | null>(null);
-  const [showNeedingAction, setShowNeedingAction] = useState(false);
-  const needingActionRef = useRef<HTMLDivElement>(null);
-  const { items: needingAction, rejectedByPayment } = useNfseNeedingAction();
+  const { items: needingAction, environment } = useNfseNeedingAction();
   const emitGate = useEmitGate();
+  const { enabled: featureOn } = useClinicFeature('nfse');
+  // R18: enquanto a produção está travada o sistema emite em teste; essas notas ficam numa seção própria
+  // (a lista/totais/ZIP abaixo seguem só produção).
+  const { data: testNotes = [] } = useAppNotesByMonth(year, m, 'test', featureOn && environment === 'test');
+  const withoutIds = useMemo(() => withoutNfse.map((p) => p.transaction_id), [withoutNfse]);
+  const { data: paymentNotes = [] } = useNotesForPayments(withoutIds, environment, featureOn);
+  const activeByPayment = useMemo(
+    () => new Map(paymentNotes.filter((d) => d.issuer_id && d.financial_transaction_id && isActive(d))
+      .map((d) => [d.financial_transaction_id!, d])),
+    [paymentNotes],
+  );
+  // Motivo da última rejeição SEM a janela de 30 dias do alerta: a lista "sem NFS-e" vem do SQL e nunca é filtrada
+  // por idade; rejeitada não conta como nota.
+  const rejectedByPayment = useMemo(
+    () => latestRejectedByPayment(paymentNotes, new Date(), environment, Infinity),
+    [paymentNotes, environment],
+  );
   const [downloading, setDownloading] = useState(false);
   const [batchUploading, setBatchUploading] = useState(false);
 
@@ -445,56 +448,13 @@ function NfseMonthList({ year, month }: { year: number; month: number }) {
     }
   };
 
-  const openNeedingAction = () => {
-    setShowNeedingAction((v) => !v);
-    requestAnimationFrame(() => needingActionRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }));
-  };
-
   return (
     <div className="space-y-6">
       {/* Alerta "precisa de ação": nota rejeitada / presa na fila / verificando há muito tempo (todos os meses) */}
-      {needingAction.length > 0 && (
-        <div ref={needingActionRef} className="rounded-xl border border-red-200 bg-red-50/60">
-          <button
-            type="button" onClick={openNeedingAction}
-            className="w-full flex items-center justify-between gap-3 p-3 text-left text-sm text-red-800"
-          >
-            <span className="flex items-center gap-2 font-medium">
-              <AlertCircle className="w-4 h-4" />
-              {needingAction.length === 1 ? '1 nota precisa de ação' : `${needingAction.length} notas precisam de ação`}
-            </span>
-            {showNeedingAction ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-          </button>
-          {showNeedingAction && (
-            <div className="divide-y divide-red-100 border-t border-red-100" data-testid="nfse-needing-action-list">
-              {needingAction.map(({ doc, reasons }) => (
-                <div key={doc.id} className="p-3 flex flex-wrap items-start justify-between gap-2 text-sm">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <NfseStatusBadge status={doc.status} doc={doc} />
-                      <span className="text-slate-800">{doc.patient_name || 'Sem paciente'}</span>
-                      <span className="text-xs text-slate-500">R$ {formatMoney(Number(doc.service_value))}</span>
-                      {doc.environment === 'test' && <span className="text-[10px] text-violet-700">(teste)</span>}
-                    </div>
-                    <p className="text-xs text-red-700 mt-0.5">{reasons.map((r) => REASON_TEXT[r]).join(' · ')}</p>
-                    <NoteProblem doc={doc} />
-                  </div>
-                  {doc.status !== 'rejected' ? (
-                    <NfseAppNoteActions doc={doc} />
-                  ) : emitGate.visible && doc.financial_transaction_id ? (
-                    <Button
-                      size="sm" variant="outline" className="h-7 text-xs"
-                      onClick={() => setIssueFor(doc.financial_transaction_id)}
-                    >
-                      Emitir de novo
-                    </Button>
-                  ) : null}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+      <NfseNeedingActionBanner
+        items={needingAction}
+        onReissue={emitGate.visible ? (ftId) => setIssueFor(ftId) : undefined}
+      />
 
       {/* Action bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -580,8 +540,9 @@ function NfseMonthList({ year, month }: { year: number; month: number }) {
           <CardContent className="pt-0">
             <div className="divide-y divide-orange-100 max-h-60 overflow-y-auto" data-testid="nfse-without-list">
               {withoutNfse.map((p) => {
-                const rejected = rejectedByPayment.get(p.transaction_id);
-                const block = emitGate.visible ? emitGate.blockFor(p) : null;
+                const active = activeByPayment.get(p.transaction_id);
+                const rejected = active ? undefined : rejectedByPayment.get(p.transaction_id);
+                const block = emitGate.visible && !active ? emitGate.blockFor(p) : null;
                 return (
                   <div key={p.transaction_id} className="py-2 flex items-center justify-between text-sm">
                     <div className="flex-1 min-w-0">
@@ -598,7 +559,13 @@ function NfseMonthList({ year, month }: { year: number; month: number }) {
                       {block && <p className="text-xs text-slate-500">{nfseErrorMessage({ code: block })}</p>}
                     </div>
                     <span className="font-medium text-orange-700 ml-3">R$ {formatMoney(Number(p.amount))}</span>
-                    {emitGate.visible && (
+                    {active ? (
+                      // já tem nota do sistema ativa (em teste não conta como nota): status + ações, sem 2ª emissão
+                      <div className="ml-3 flex flex-col items-end gap-1">
+                        <NfseStatusBadge status={active.status} doc={active} />
+                        <NfseAppNoteActions doc={active} />
+                      </div>
+                    ) : emitGate.visible && (
                       <Button
                         size="sm" variant="outline" className="ml-3 h-7 text-xs"
                         disabled={!!block} title={block ? nfseErrorMessage({ code: block }) : undefined}
@@ -614,6 +581,8 @@ function NfseMonthList({ year, month }: { year: number; month: number }) {
           </CardContent>
         </Card>
       )}
+
+      {environment === 'test' && <NfseTestNotesSection notes={testNotes} />}
 
       {/* Lista de notas */}
       <Card>

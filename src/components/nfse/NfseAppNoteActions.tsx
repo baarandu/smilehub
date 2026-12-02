@@ -56,7 +56,9 @@ export function NfseAppNoteActions({ doc, now: fixedNow }: Props) {
 
   const canEmit = canEmitNfse(roles ?? []);
   const canCancel = canCancelNfse(roles ?? []);
-  const verifiable = doc.status === 'pending_check' || doc.status === 'queued';
+  const cancelPending = doc.status === 'issued' && !!doc.cancel_requested_at;
+  // cancelamento em verificação: a recuperação concilia (nfse-recover); oferece Verificar, não um 2º Cancelar
+  const verifiable = doc.status === 'pending_check' || doc.status === 'queued' || cancelPending;
   const availableAt = verifyAvailableAt(doc);
   const waitMs = availableAt ? availableAt.getTime() - now.getTime() : 0;
   const stale = isQueueStale(doc, now);
@@ -133,9 +135,11 @@ export function NfseAppNoteActions({ doc, now: fixedNow }: Props) {
         )}
         {doc.status === 'issued' && canCancel && (
           <>
-            <Button size="sm" variant="outline" className="h-7 text-xs text-red-700" disabled={busy} onClick={() => setCancelOpen(true)}>
-              Cancelar
-            </Button>
+            {!cancelPending && (
+              <Button size="sm" variant="outline" className="h-7 text-xs text-red-700" disabled={busy} onClick={() => setCancelOpen(true)}>
+                Cancelar
+              </Button>
+            )}
             <Button size="sm" variant="outline" className="h-7 text-xs" disabled={busy} onClick={handlePortal}>
               Já cancelei no portal
             </Button>

@@ -11,7 +11,8 @@ import { useEmitNfse, useNfsePreview } from '@/hooks/useNfseDocuments';
 import { NfseFunctionError, type NfseEmitResult } from '@/services/nfseIssuers';
 import { formatMoney } from '@/utils/budgetUtils';
 import { nfseErrorMessage } from './nfseErrorMessages';
-import type { NfsePreview, NfseTaker } from '@/types/nfseDocument';
+import type { NfsePreview, NfseStatus, NfseTaker } from '@/types/nfseDocument';
+import { nfseStatusLabel } from './NfseStatusBadge';
 
 interface Props {
   transactionId: string;
@@ -102,8 +103,9 @@ function IssueForm({ preview, transactionId, onDone }: {
   const emit = useEmitNfse();
 
   const blocked = preview.blocks.length > 0;
-  const destWarning = !isTest && !!preview.dest;
   const d = digits(doc);
+  // o servidor tira o dest quando o tomador editado é o próprio paciente (taker.ts): só avisa se ainda sobra dest
+  const destWarning = !isTest && !!preview.dest && d !== digits(preview.dest.cpf);
   const takerOk = (d.length === 11 || d.length === 14) && name.trim().length > 0;
   const today = todayBrasilia();
   const competenceOk = !!competence && competence <= today;
@@ -144,6 +146,13 @@ function IssueForm({ preview, transactionId, onDone }: {
           <div className="space-y-1 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800">
             <p className="font-medium">Não dá para emitir a nota deste pagamento:</p>
             {preview.blocks.map((b) => <p key={b}>{nfseErrorMessage({ code: b })}</p>)}
+            {preview.existing && (
+              <p className="font-medium">
+                Nota existente: {nfseStatusLabel({
+                  status: preview.existing.status as NfseStatus, environment: preview.environment, issuer_id: 'app',
+                })}
+              </p>
+            )}
           </div>
         )}
 

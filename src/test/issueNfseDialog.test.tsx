@@ -166,3 +166,13 @@ describe('IssueNfseDialog', () => {
     expect(screen.getByText('Você não tem permissão para esta ação.')).toBeInTheDocument();
   });
 });
+
+describe('IssueNfseDialog: pagamento que já tem nota de teste emitida', () => {
+  it('mostra o bloqueio active_note com o status da nota existente', () => {
+    preview = base({ blocks: ['active_note'], existing: { document_id: 'd9', status: 'issued' } });
+    renderIt();
+    expect(screen.getByText(/já tem uma nota ativa/)).toBeInTheDocument();
+    expect(screen.getByText(/Nota existente: Emitida \(teste\)/)).toBeInTheDocument();
+    expect(confirmBtn()).toBeNull();
+  });
+});

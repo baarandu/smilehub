@@ -1,7 +1,11 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { nfseDocumentsService } from '@/services/nfseDocuments';
 import { useClinicFeature } from '@/hooks/useClinicFeature';
-import { latestRejectedByPayment, notesNeedingAction } from '@/components/nfse/nfseDocumentState';
+import {
+  emissionEnvironment, notesNeedingAction, REJECTION_ALERT_WINDOW_MS,
+} from '@/components/nfse/nfseDocumentState';
+import { useClinic } from '@/contexts/ClinicContext';
+import { useNfseIssuer, useNfseProductionEnabled } from '@/hooks/useNfseIssuer';
 import type {
   NfseUploadInput, NfseStatus, MarkExternalNfseInput, MarkExternalToothInput, NfseEmitInput, NfseCancelAppInput,
 } from '@/types/nfseDocument';
@@ -187,12 +191,23 @@ export function useConfirmPortalCancelNfse() {
   });
 }
 
+/** Ambiente em que o servidor emite hoje (teste enquanto a chave de produção estiver desligada). */
+export function useNfseEmissionEnvironment() {
+  const { clinicId } = useClinic();
+  const { enabled } = useClinicFeature('nfse');
+  const issuer = useNfseIssuer(enabled ? clinicId : null);
+  const prod = useNfseProductionEnabled();
+  return emissionEnvironment(prod.data, issuer.data?.status);
+}
+
 /** Candidatas ao alerta "precisa de ação" (filtrar com notesNeedingAction). Só com o recurso nfse. */
-export function useNfseNeedingActionCandidates() {
+export function useNfseNeedingActionCandidates(environment: 'test' | 'production') {
   const { enabled } = useClinicFeature('nfse');
   return useQuery({
-    queryKey: ['nfse', 'needing-action'],
-    queryFn: () => nfseDocumentsService.listNeedingActionCandidates(),
+    queryKey: ['nfse', 'needing-action', environment],
+    queryFn: () => nfseDocumentsService.listNeedingActionCandidates(
+      environment, new Date(Date.now() - REJECTION_ALERT_WINDOW_MS).toISOString(),
+    ),
     enabled,
     staleTime: 60_000,
     refetchInterval: 5 * 60_000,
@@ -201,13 +216,31 @@ export function useNfseNeedingActionCandidates() {
 
 /** Alerta "precisa de ação" (contagem no cabeçalho do Financeiro e lista na aba Notas Fiscais). */
 export function useNfseNeedingAction() {
-  const q = useNfseNeedingActionCandidates();
+  const environment = useNfseEmissionEnvironment();
+  const q = useNfseNeedingActionCandidates(environment);
   const docs = q.data ?? [];
   const now = new Date();
   return {
-    items: notesNeedingAction(docs, now),
-    /** pagamento → última nota do app rejeitada (ainda sem nota ativa), para mostrar o motivo na lista "sem NFS-e" */
-    rejectedByPayment: latestRejectedByPayment(docs),
+    environment,
+    items: notesNeedingAction(docs, now, environment),
     isLoading: q.isLoading,
   };
+}
+
+/** Notas do app do mês num ambiente (seção de teste da aba). */
+export function useAppNotesByMonth(year: number, month: number, environment: 'test' | 'production', enabled: boolean) {
+  return useQuery({
+    queryKey: ['nfse', 'app-month', environment, year, month],
+    queryFn: () => nfseDocumentsService.listAppNotesByMonth(year, month, environment),
+    enabled,
+  });
+}
+
+/** Notas dos pagamentos da lista "sem NFS-e" (no ambiente atual): nota do app ativa ou motivo da última rejeição. */
+export function useNotesForPayments(ftIds: string[], environment: 'test' | 'production', enabled: boolean) {
+  return useQuery({
+    queryKey: ['nfse', 'payment-notes', environment, [...ftIds].sort().join(',')],
+    queryFn: () => nfseDocumentsService.listNotesForPayments(ftIds, environment),
+    enabled: enabled && ftIds.length > 0,
+  });
 }

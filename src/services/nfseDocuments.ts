@@ -38,6 +38,17 @@ const EXISTS_STATUSES = ['issued', 'substituted'];
 const ACTIVE_INDEX = 'nfse_documents_one_active_per_payment';
 const ACTIVE_STATUSES = ['processing', 'pending_check', 'queued', 'issued'];
 
+// Nota do app nasce sem patient_id (nfse_reserve_dps): o paciente/descrição vêm do pagamento.
+const APP_NOTE_SELECT = '*, patient:patients(name), payment:financial_transactions(description, date, patient:patients(name))';
+function withAppNoteRelations(row: any): NfseDocumentWithRelations {
+  return {
+    ...row,
+    patient_name: row.patient?.name ?? row.payment?.patient?.name ?? null,
+    payment_description: row.payment?.description ?? null,
+    payment_date: row.payment?.date ?? null,
+  } as NfseDocumentWithRelations;
+}
+
 const NOTHING_CHANGED = 'Nenhuma nota foi alterada. Atualize a tela e tente novamente.';
 const APP_NOTE_LOCKED = 'Notas emitidas pelo sistema não podem ser alteradas ou excluídas por aqui.';
 
@@ -635,18 +646,19 @@ export const nfseDocumentsService = {
   },
 
   /**
-   * Notas do app que podem precisar de alguém (alerta "precisa de ação"), de TODOS os meses e dos dois ambientes
-   * (em teste é o único jeito de a secretaria ver uma nota rejeitada/presa). Traz também as outras notas dos
-   * pagamentos rejeitados, para notesNeedingAction saber se foram reemitidos/marcados depois.
+   * Candidatas ao alerta "precisa de ação", só do ambiente em que o servidor emite hoje: em fila/verificação (sem
+   * limite de data: são ativas e poucas) e rejeitadas desde `rejectedSince`. Traz também as outras notas dos
+   * pagamentos rejeitados (mesmo ambiente), para saber se foram reemitidos/retirados/marcados depois.
    */
-  async listNeedingActionCandidates(): Promise<NfseDocumentWithRelations[]> {
+  async listNeedingActionCandidates(environment: 'test' | 'production', rejectedSince: string): Promise<NfseDocumentWithRelations[]> {
     const { clinicId } = await getClinicContext();
     const { data, error } = await (supabase as any)
       .from('nfse_documents')
-      .select('*, patient:patients(name)')
+      .select(APP_NOTE_SELECT)
       .eq('clinic_id', clinicId)
+      .eq('environment', environment)
       .not('issuer_id', 'is', null)
-      .in('status', ['rejected', 'queued', 'pending_check']);
+      .or(`status.in.(queued,pending_check),and(status.eq.rejected,created_at.gte.${rejectedSince})`);
     if (error) throw error;
     const rows = (data || []) as any[];
     const rejectedFt = [...new Set(rows.filter((r) => r.status === 'rejected' && r.financial_transaction_id)
@@ -655,14 +667,54 @@ export const nfseDocumentsService = {
     for (let i = 0; i < rejectedFt.length; i += 200) {
       const { data: more, error: e2 } = await (supabase as any)
         .from('nfse_documents')
-        .select('*, patient:patients(name)')
+        .select(APP_NOTE_SELECT)
         .eq('clinic_id', clinicId)
+        .eq('environment', environment)
         .in('financial_transaction_id', rejectedFt.slice(i, i + 200))
         .not('status', 'in', '(rejected,queued,pending_check)');
       if (e2) throw e2; // falha fechada: sem saber se foi reemitida, não mostra nada errado
       others.push(...(more || []));
     }
-    return [...rows, ...others].map((row) => ({ ...row, patient_name: row.patient?.name ?? null })) as NfseDocumentWithRelations[];
+    return [...rows, ...others].map(withAppNoteRelations);
+  },
+
+  /** Notas do app de um ambiente com data de emissão no mês (seção "teste" da aba enquanto a produção está travada). */
+  async listAppNotesByMonth(year: number, month: number, environment: 'test' | 'production'): Promise<NfseDocumentWithRelations[]> {
+    const { clinicId } = await getClinicContext();
+    const start = `${year}-${String(month).padStart(2, '0')}-01`;
+    const end = `${year}-${String(month).padStart(2, '0')}-${String(new Date(year, month, 0).getDate()).padStart(2, '0')}`;
+    const { data, error } = await (supabase as any)
+      .from('nfse_documents')
+      .select(APP_NOTE_SELECT)
+      .eq('clinic_id', clinicId)
+      .eq('environment', environment)
+      .not('issuer_id', 'is', null)
+      .gte('issue_date', start)
+      .lte('issue_date', end)
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    return ((data || []) as any[]).map(withAppNoteRelations);
+  },
+
+  /**
+   * Todas as notas (qualquer status/origem, sem limite de data) dos pagamentos dados, no ambiente dado: a linha
+   * "sem NFS-e" mostra a nota do app ativa ou o motivo da última rejeição.
+   */
+  async listNotesForPayments(ftIds: string[], environment: 'test' | 'production'): Promise<NfseDocumentWithRelations[]> {
+    if (ftIds.length === 0) return [];
+    const { clinicId } = await getClinicContext();
+    const out: any[] = [];
+    for (let i = 0; i < ftIds.length; i += 200) {
+      const { data, error } = await (supabase as any)
+        .from('nfse_documents')
+        .select(APP_NOTE_SELECT)
+        .eq('clinic_id', clinicId)
+        .eq('environment', environment)
+        .in('financial_transaction_id', ftIds.slice(i, i + 200));
+      if (error) throw error;
+      out.push(...(data || []));
+    }
+    return out.map(withAppNoteRelations);
   },
 
   // ---- Emissão pelo app. Todo 2xx é lido pelo CORPO (R8): 202 nunca vira "emitida"/"cancelada". ----
