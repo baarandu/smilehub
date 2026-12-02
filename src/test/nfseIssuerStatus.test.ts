@@ -66,3 +66,12 @@ describe('productionLockMessage', () => {
     expect(productionLockMessage(true)).toBeNull();
   });
 });
+
+describe('nfseSaveErrorMessage', () => {
+  it('traduz as travas da data de corte', async () => {
+    const { nfseSaveErrorMessage } = await import('@/components/nfse/nfseErrorMessages');
+    expect(nfseSaveErrorMessage({ message: 'NFSE_CUTOFF_LOCKED: x' })).toMatch(/travada após a liberação da produção/);
+    expect(nfseSaveErrorMessage(new Error('NFSE_CUTOFF_PAST: y'))).toMatch(/anterior a hoje/);
+    expect(nfseSaveErrorMessage(null)).toBe('Erro ao salvar.');
+  });
+});

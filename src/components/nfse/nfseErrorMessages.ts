@@ -37,6 +37,8 @@ const MESSAGES: Record<string, string> = {
   payment_date_missing: 'Este pagamento está sem data. Preencha a data para emitir.',
   future_competence: 'A competência não pode ser uma data futura.',
   dest_unsupported_in_production: 'Em produção ainda não dá para enviar o destinatário. Desligue essa opção nas configurações do emissor.',
+  cutoff_locked: 'Data de corte travada após a liberação da produção. Alterações só pelo suporte (SQL), com a consulta prévia.',
+  cutoff_past: 'A data de corte não pode ser anterior a hoje.',
   not_due: 'Ainda é cedo para verificar de novo. Tente em instantes.',
   queued: 'Nota na fila: o governo está fora do ar. O sistema tenta de novo sozinho.',
   taker_document_missing: 'Informe o CPF ou CNPJ do tomador da nota.',
@@ -64,4 +66,12 @@ export function nfseErrorMessage(err: NfseApiError | { code?: string } | null | 
     msg += ' ' + e.message;
   }
   return msg;
+}
+
+/** Erro de gravação do emissor (PostgREST): traduz as travas de data de corte do banco. */
+export function nfseSaveErrorMessage(e: unknown): string {
+  const m = e instanceof Error ? e.message : typeof (e as { message?: unknown })?.message === 'string' ? (e as { message: string }).message : '';
+  if (m.includes('NFSE_CUTOFF_LOCKED')) return nfseErrorMessage({ code: 'cutoff_locked' });
+  if (m.includes('NFSE_CUTOFF_PAST')) return nfseErrorMessage({ code: 'cutoff_past' });
+  return m || 'Erro ao salvar.';
 }

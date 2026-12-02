@@ -6,6 +6,7 @@ import type { NfseIssuer } from '@/types/nfseIssuer';
 let issuer: NfseIssuer | null = null;
 let notes: unknown[] = [];
 let profile: unknown = null;
+let prodOn = false;
 const emitFn = vi.fn();
 const cancelFn = vi.fn();
 const verifyFn = vi.fn();
@@ -28,7 +29,7 @@ vi.mock('@/hooks/useNfseIssuer', () => {
   const m = () => ({ mutateAsync: vi.fn(), isPending: false });
   const mk2 = (fn: () => unknown) => () => ({ mutateAsync: (...a: unknown[]) => (fn() as (...x: unknown[]) => unknown)(...a), isPending: false });
   return {
-    useNfseProductionEnabled: () => ({ data: false }),
+    useNfseProductionEnabled: () => ({ data: prodOn }),
     useSaveNfseIssuer: mk2(() => saveFn), useVerifyNfseIssuer: mk2(() => verifyFn),
     useEmitNfseTest: mk2(() => emitFn), useCancelNfseTest: mk2(() => cancelFn),
     useNfseIssuer: () => ({ data: issuer, isLoading: false }),
@@ -57,7 +58,7 @@ function renderIt() {
   return render(<QueryClientProvider client={qc}><NfseIssuerSettings /></QueryClientProvider>);
 }
 
-beforeEach(() => { issuer = null; notes = []; profile = null; emitFn.mockReset(); cancelFn.mockReset(); verifyFn.mockReset(); saveFn.mockReset(); });
+beforeEach(() => { issuer = null; notes = []; profile = null; prodOn = false; emitFn.mockReset(); cancelFn.mockReset(); verifyFn.mockReset(); saveFn.mockReset(); });
 
 describe('NfseIssuerSettings', () => {
   it('emissor draft sem certificado: mostra Enviar certificado e nenhum botão de produção', () => {
@@ -213,6 +214,27 @@ describe('NfseIssuerSettings', () => {
       renderIt();
       await screen.findByText('São Paulo');
       expect(screen.getByLabelText('Emitir pelo sistema a partir de')).toHaveValue('2026-11-01');
+      expect(saveBtn()).not.toBeDisabled();
+    });
+
+    it('produção ligada → campo data de corte só leitura com o aviso', async () => {
+      prodOn = true;
+      issuer = mk({ app_emission_start_date: '2026-11-01' });
+      renderIt();
+      await screen.findByText('São Paulo');
+      const input = screen.getByLabelText('Emitir pelo sistema a partir de');
+      expect(input).toHaveAttribute('readonly');
+      expect(screen.getByText('Data de corte travada após a liberação da produção. Alterações só pelo suporte (SQL), com a consulta prévia.')).toBeInTheDocument();
+      expect(saveBtn()).not.toBeDisabled();
+    });
+
+    it('mudar data de corte para o passado bloqueia salvar', async () => {
+      issuer = mk({ app_emission_start_date: '2099-01-01' });
+      renderIt();
+      await screen.findByText('São Paulo');
+      fireEvent.change(screen.getByLabelText('Emitir pelo sistema a partir de'), { target: { value: '2020-01-01' } });
+      expect(saveBtn()).toBeDisabled();
+      fireEvent.change(screen.getByLabelText('Emitir pelo sistema a partir de'), { target: { value: '2099-01-01' } });
       expect(saveBtn()).not.toBeDisabled();
     });
 

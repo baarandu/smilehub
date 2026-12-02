@@ -21,7 +21,7 @@ import {
 } from '@/hooks/useNfseIssuer';
 import type { NfseIssuer, NfseIssuerInput, NfsePersonKind } from '@/types/nfseIssuer';
 import { nextStepFor, statusLabel, certDaysLeft, productionLockMessage } from './nfseIssuerStatus';
-import { nfseErrorMessage } from './nfseErrorMessages';
+import { nfseErrorMessage, nfseSaveErrorMessage } from './nfseErrorMessages';
 import { NfseCertificateUpload } from './NfseCertificateUpload';
 import { loadMunicipios, findMunicipioCode, isKnownMunicipio, normalizeUf, type Municipio } from './municipios';
 
@@ -232,7 +232,8 @@ function NfseIssuerSettingsContent() {
   const holderInvalid = form.person_kind === 'pfae' && digits(form.holder_cpf).length !== 11;
   const isSimples = form.person_kind === 'pj' && form.tax_regime === 'simples';
   const rateInvalid = isSimples && approxRateInvalid(form.approx_tax_rate);
-  const cutoffBad = cutoffInvalid(issuer?.app_emission_start_date ?? '', form.app_emission_start_date);
+  const cutoffLocked = productionEnabled && !!issuer;
+  const cutoffBad = !cutoffLocked && cutoffInvalid(issuer?.app_emission_start_date ?? '', form.app_emission_start_date);
   const formInvalid = rateInvalid || cutoffBad || cityInvalid || docInvalid || holderInvalid || !form.legal_name.trim() || !/^\d{6}$/.test(form.service_code);
 
   const warning = useMemo(
@@ -253,7 +254,7 @@ function NfseIssuerSettingsContent() {
       await save.mutateAsync(toInput(form));
       toast({ title: 'Salvo', description: 'Emissor de NFS-e salvo.' });
     } catch (e) {
-      toast({ variant: 'destructive', title: 'Erro', description: e instanceof Error ? e.message : 'Erro ao salvar.' });
+      toast({ variant: 'destructive', title: 'Erro', description: nfseSaveErrorMessage(e) });
     }
   };
 
@@ -483,8 +484,12 @@ function NfseIssuerSettingsContent() {
           <div className="space-y-1 sm:col-span-2">
             <Label htmlFor="nfse-cutoff">Emitir pelo sistema a partir de</Label>
             <Input id="nfse-cutoff" type="date" value={form.app_emission_start_date}
+              readOnly={cutoffLocked} min={cutoffLocked ? undefined : todayLocal()}
               onChange={(e) => set('app_emission_start_date', e.target.value)} aria-invalid={cutoffBad} />
             <p className="text-xs text-muted-foreground">Pagamentos anteriores ficam como emitidos fora do sistema</p>
+            {cutoffLocked && (
+              <p className="text-xs text-amber-700">Data de corte travada após a liberação da produção. Alterações só pelo suporte (SQL), com a consulta prévia.</p>
+            )}
             <p className="text-xs text-amber-700">Use a data em que a clínica começa a emitir pelo sistema (o dia da virada ou depois). Nunca uma data no passado: pagamentos antigos já marcados podem voltar como pendentes e gerar nota em dobro.</p>
             {cutoffBad && <p role="alert" className="text-xs text-destructive">Data anterior a hoje não é permitida.</p>}
           </div>
