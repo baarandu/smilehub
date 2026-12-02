@@ -107,3 +107,35 @@ Deno.test("applyTakerOverride revalida e preserva o formato", () => {
   // override igual ao paciente: dest redundante some
   assertEquals(applyTakerOverride(base, { docType: "cpf", doc: CPF_B, name: "Paciente" }).dest, null);
 });
+
+Deno.test("tomador inválido: candidate traz o documento/nome selecionados (DV errado) com taker null", () => {
+  const r = resolveTaker({
+    payment: { ...PAYER, payer_cpf: "529.982.247-24" },
+    patient: PATIENT,
+    sendPatientAsDest: false,
+  });
+  assertEquals(r.taker, null);
+  assertEquals(r.source, "payer");
+  assertEquals(r.candidate, { docType: "cpf", doc: "52998224724", name: "Pagador Teste" });
+});
+
+Deno.test("sem pagador nem paciente: candidate com strings vazias", () => {
+  const r = resolveTaker({
+    payment: { payer_is_patient: null, payer_type: null, payer_name: null, payer_cpf: null },
+    patient: null,
+    sendPatientAsDest: false,
+  });
+  assertEquals(r.taker, null);
+  assertEquals(r.candidate, { docType: "cpf", doc: "", name: "" });
+});
+
+Deno.test("payer_type PJ: candidate.docType cnpj mesmo com problema", () => {
+  const r = resolveTaker({
+    payment: { ...PAYER, payer_type: "PJ", payer_cpf: "52998224725" },
+    patient: PATIENT,
+    sendPatientAsDest: false,
+  });
+  assertEquals(r.problems, ["taker_document_invalid"]);
+  assertEquals(r.candidate.docType, "cnpj");
+  assertEquals(r.candidate.doc, "52998224725");
+});

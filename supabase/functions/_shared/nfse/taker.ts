@@ -6,7 +6,8 @@ export type TakerProblem = "taker_document_missing" | "taker_document_invalid" |
 export type Taker = { docType: "cpf" | "cnpj"; doc: string; name: string };
 export type Dest = { cpf: string; name: string };
 export type ResolvedTaker = {
-  taker: Taker | null;
+  taker: Taker | null; // só não nulo quando válido
+  candidate: Taker; // o que foi selecionado (só dígitos, sem validar); strings vazias se nada disponível
   dest: Dest | null;
   source: "payer" | "patient";
   problems: TakerProblem[];
@@ -48,7 +49,8 @@ function build(docType: "cpf" | "cnpj", rawDoc: string | null | undefined, rawNa
   if (!doc) problems.push("taker_document_missing");
   else if (!(docType === "cnpj" ? validCnpj(doc) : validCpf(doc))) problems.push("taker_document_invalid");
   if (!name) problems.push("taker_name_missing");
-  return { taker: problems.length ? null : { docType, doc, name }, problems };
+  const candidate: Taker = { docType, doc, name };
+  return { taker: problems.length ? null : candidate, candidate, problems };
 }
 
 export function resolveTaker(input: {
@@ -64,19 +66,19 @@ export function resolveTaker(input: {
   const { payment: p, patient } = input;
   const hasPayer = p.payer_is_patient !== true && (!!p.payer_name?.trim() || !!digits(p.payer_cpf));
   if (!hasPayer) {
-    const { taker, problems } = build("cpf", patient?.cpf, patient?.name);
-    return { taker, dest: null, source: "patient", problems };
+    const { taker, candidate, problems } = build("cpf", patient?.cpf, patient?.name);
+    return { taker, candidate, dest: null, source: "patient", problems };
   }
   const payerDoc = digits(p.payer_cpf);
   const docType = p.payer_type === "PJ" || payerDoc.length === 14 ? "cnpj" : "cpf";
-  const { taker, problems } = build(docType, payerDoc, p.payer_name);
+  const { taker, candidate, problems } = build(docType, payerDoc, p.payer_name);
   let dest: Dest | null = null;
   const patientCpf = digits(patient?.cpf);
   if (input.sendPatientAsDest && patient && validCpf(patientCpf) && patientCpf !== payerDoc) {
     const name = sanitizeXmlText(patient.name);
     if (name) dest = { cpf: patientCpf, name };
   }
-  return { taker, dest, source: "payer", problems };
+  return { taker, candidate, dest, source: "payer", problems };
 }
 
 export function applyTakerOverride(
