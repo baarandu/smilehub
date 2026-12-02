@@ -39,3 +39,16 @@ Deno.test('displayMessage: amigável quando mapeado; senão o texto do governo (
   assertEquals(displayMessage({ code: 'E1235', message: 'a'.repeat(900) }).length <= 500, true);
   assertEquals(displayMessage({ code: 'E9999', message: '' }), 'Erro E9999 retornado pela Receita/Prefeitura');
 });
+
+Deno.test('parseErrorBody: "erro" como lista (resposta de eventos) e chaves minúsculas', () => {
+  const c = parseErrorBody({
+    tipoAmbiente: 2,
+    erro: [{ codigo: 'E0840', descricao: 'Evento já registrado', complemento: 'x' }, { Codigo: 'E1', Descricao: 'y' }],
+  });
+  assertEquals(c.map((e) => e.code), ['E0840', 'E1']);
+  assertEquals(c[0].message, 'Evento já registrado — x');
+});
+
+Deno.test('parseErrorBody: "erros"/"erro" com objeto aninhado em mensagem/descricao como string', () => {
+  assertEquals(parseErrorBody({ erro: 'Falha interna' }), [{ code: 'SEM_CODIGO', message: 'Falha interna' }]);
+});

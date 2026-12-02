@@ -295,3 +295,15 @@ Deno.test("certificado vencido: 400 expired, governo nunca chamado, nota intacta
   assertEquals(r.seen.calls, 0);
   assertEquals(doc(db).status, "issued");
 });
+
+Deno.test("não confirmado com texto do governo: auditoria guarda gov_detail (≤ 300), nota intacta", async () => {
+  const db = await seed();
+  const r = await run(db, req({ token: "tok-admin" }), fail("uncertain", 500, {
+    codes: [{ code: "HTTP_500", message: "" }, { code: "E0999", message: "Falha ao processar o evento" }],
+  }));
+  assertEquals(r.status, 503);
+  assertEquals(doc(db).status, "issued");
+  await new Promise((res) => setTimeout(res, 0));
+  const a = db.tables.audit_logs.find((x) => x.action === "NFSE_TEST_CANCEL");
+  assertEquals((a?.new_data as Record<string, unknown>)?.gov_detail, "E0999: Falha ao processar o evento");
+});

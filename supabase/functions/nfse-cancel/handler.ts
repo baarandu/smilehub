@@ -160,7 +160,22 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
     // unavailable | timeout | network | uncertain: o governo não confirmou. A nota NUNCA vira canceled sem
     // confirmação: continua issued, sem tocar em canceled_at/cancellation_reason. Em timeout/network/uncertain
     // o evento pode ter sido registrado; uma nova tentativa pode voltar rejeitada por evento já existente.
-    audit("unconfirmed", r);
+    // Texto do governo (se veio) só na auditoria, para diagnóstico; não muda a decisão (nota segue issued).
+    const govCode = !r.ok ? r.codes.find((c) => !c.code.startsWith("HTTP_")) : undefined;
+    log.audit(supabase, {
+      action: "NFSE_TEST_CANCEL",
+      table_name: "nfse_documents",
+      record_id: doc.id,
+      user_id: user.id,
+      clinic_id: issuer.clinic_id,
+      details: {
+        issuer_id: issuer.id,
+        document_id: doc.id,
+        outcome: "unconfirmed",
+        ...auditMeta(r),
+        ...(govCode ? { gov_detail: displayMessage(govCode).slice(0, 300) } : {}),
+      },
+    });
     const out: Record<string, unknown> = {
       code: "cancel_unconfirmed",
       document_id: doc.id,

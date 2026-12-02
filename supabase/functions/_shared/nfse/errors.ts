@@ -46,8 +46,17 @@ export function parseErrorBody(body: unknown): ErrorCode[] {
       if (Array.isArray(b[k])) for (const e of b[k] as unknown[]) { const c = toCode(e); if (c) out.push(c); }
     }
     for (const k of ['erro', 'Erro']) {
-      const c = toCode(b[k]);
-      if (c) out.push(c);
+      const v = b[k];
+      if (Array.isArray(v)) {
+        // Respostas de eventos trazem "erro" como lista.
+        for (const e of v) { const c = toCode(e); if (c) out.push(c); }
+      } else if (typeof v === 'string' && v.trim()) {
+        // Texto sem código: não prova rejeição (o cliente não o usa para classificar), só explica.
+        out.push({ code: 'SEM_CODIGO', message: v.trim().slice(0, 500) });
+      } else {
+        const c = toCode(v);
+        if (c) out.push(c);
+      }
     }
     return out;
   } catch {

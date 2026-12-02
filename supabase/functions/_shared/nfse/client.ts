@@ -283,8 +283,10 @@ export function createNfseClient(opts: NfseClientOpts): NfseClient {
       };
     }
     const http = [{ code: `HTTP_${s}`, message: '' }];
-    if (s >= 500 && (s === 502 || s === 504 || !codes.length)) {
-      return { ok: false, status: s, kind: 'uncertain', codes: s === 502 || s === 504 ? (codes.length ? codes : http) : http, meta };
+    // Texto sem código (SEM_CODIGO) não prova rejeição: 5xx assim continua incerto.
+    if (s >= 500 && (s === 502 || s === 504 || !codes.some((c) => c.code !== 'SEM_CODIGO'))) {
+      // Os códigos/textos lidos vão junto (só para auditoria e diagnóstico; não mudam a classificação).
+      return { ok: false, status: s, kind: 'uncertain', codes: codes.length ? [...http, ...codes] : http, meta };
     }
     return { ok: false, status: s, kind: 'rejected', codes: codes.length ? codes : http, meta };
   }
