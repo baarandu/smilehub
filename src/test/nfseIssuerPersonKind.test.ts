@@ -45,6 +45,11 @@ describe('toInput: Simples', () => {
   it('apuração vazia salva "1"', () => {
     expect(toInput(pj).simples_apuracao).toBe('1');
   });
+  it('emissor existente com apuração NULL e nada escolhido: não envia o campo', () => {
+    expect(toInput(pj, { simples_apuracao: null }).simples_apuracao).toBeNull();
+    expect(toInput({ ...pj, simples_apuracao: '2' }, { simples_apuracao: null }).simples_apuracao).toBe('2');
+    expect(toInput(pj, { simples_apuracao: '3' }).simples_apuracao).toBe('1');
+  });
   it('alíquota aproximada vira número com duas casas', () => {
     expect(toInput({ ...pj, approx_tax_rate: '4,5' }).approx_tax_rate).toBe(4.5);
     expect(toInput({ ...pj, approx_tax_rate: '' }).approx_tax_rate).toBeNull();

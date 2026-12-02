@@ -72,6 +72,7 @@ describe('nfseSaveErrorMessage', () => {
     const { nfseSaveErrorMessage } = await import('@/components/nfse/nfseErrorMessages');
     expect(nfseSaveErrorMessage({ message: 'NFSE_CUTOFF_LOCKED: x' })).toMatch(/travada após a liberação da produção/);
     expect(nfseSaveErrorMessage(new Error('NFSE_CUTOFF_PAST: y'))).toMatch(/anterior a hoje/);
+    expect(nfseSaveErrorMessage({ message: 'NFSE_CUTOFF_REQUIRED: z' })).toBe('Defina a data de corte antes de liberar a produção deste emissor.');
     expect(nfseSaveErrorMessage(null)).toBe('Erro ao salvar.');
   });
 });

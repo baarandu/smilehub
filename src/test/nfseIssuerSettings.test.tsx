@@ -219,7 +219,7 @@ describe('NfseIssuerSettings', () => {
 
     it('produção ligada → campo data de corte só leitura com o aviso', async () => {
       prodOn = true;
-      issuer = mk({ app_emission_start_date: '2026-11-01' });
+      issuer = mk({ status: 'production', cert_valid_until: '2099-01-01T00:00:00Z', app_emission_start_date: '2026-11-01' });
       renderIt();
       await screen.findByText('São Paulo');
       const input = screen.getByLabelText('Emitir pelo sistema a partir de');
@@ -236,6 +236,64 @@ describe('NfseIssuerSettings', () => {
       expect(saveBtn()).toBeDisabled();
       fireEvent.change(screen.getByLabelText('Emitir pelo sistema a partir de'), { target: { value: '2099-01-01' } });
       expect(saveBtn()).not.toBeDisabled();
+    });
+
+    it('corte vazio continua editável mesmo com a chave global ligada', async () => {
+      prodOn = true;
+      issuer = mk({ status: 'production', cert_valid_until: '2099-01-01T00:00:00Z', app_emission_start_date: null });
+      renderIt();
+      await screen.findByText('São Paulo');
+      const input = screen.getByLabelText('Emitir pelo sistema a partir de');
+      expect(input).not.toHaveAttribute('readonly');
+      fireEvent.change(input, { target: { value: '2020-01-01' } });
+      expect(saveBtn()).toBeDisabled();
+      fireEvent.change(input, { target: { value: '2099-01-01' } });
+      expect(saveBtn()).not.toBeDisabled();
+    });
+
+    it('chave global ligada, emissor fora de produção com corte definido: segue editável (só futuro)', async () => {
+      prodOn = true;
+      issuer = mk({ status: 'test_ok', cert_valid_until: '2099-01-01T00:00:00Z', app_emission_start_date: '2099-01-01' });
+      renderIt();
+      await screen.findByText('São Paulo');
+      expect(screen.getByLabelText('Emitir pelo sistema a partir de')).not.toHaveAttribute('readonly');
+    });
+
+    it('salvar só a data de corte não rebaixa o status (simples_apuracao NULL preservado)', async () => {
+      issuer = mk({ status: 'test_ok', cert_valid_until: '2099-01-01T00:00:00Z', simples_apuracao: null });
+      saveFn.mockResolvedValue({});
+      renderIt();
+      await screen.findByText('São Paulo');
+      fireEvent.change(screen.getByLabelText('Emitir pelo sistema a partir de'), { target: { value: '2099-01-01' } });
+      expect(screen.queryByText(/nova nota de teste/i)).toBeNull();
+      fireEvent.click(saveBtn());
+      await waitFor(() => expect(saveFn).toHaveBeenCalled());
+      const payload = saveFn.mock.calls[0][0];
+      expect(payload.simples_apuracao).toBeNull();
+      expect(payload.app_emission_start_date).toBe('2099-01-01');
+    });
+
+    it('alterar a apuração mostra o aviso de nova nota de teste', async () => {
+      issuer = mk({ status: 'test_ok', cert_valid_until: '2099-01-01T00:00:00Z', simples_apuracao: '1' });
+      renderIt();
+      await screen.findByText('São Paulo');
+      const trigger = screen.getByRole('combobox', { name: /regime de apuração do simples/i });
+      fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+      fireEvent.click(await screen.findByRole('option', { name: 'ISS fora do Simples' }));
+      expect(screen.getByText('Isso exigirá nova nota de teste.')).toBeInTheDocument();
+    });
+
+    it('apuração NULL: escolher explicitamente um valor avisa e envia o valor', async () => {
+      issuer = mk({ status: 'test_ok', cert_valid_until: '2099-01-01T00:00:00Z', simples_apuracao: null });
+      saveFn.mockResolvedValue({});
+      renderIt();
+      await screen.findByText('São Paulo');
+      fireEvent.keyDown(screen.getByRole('combobox', { name: /regime de apuração do simples/i }), { key: 'ArrowDown' });
+      fireEvent.click(await screen.findByRole('option', { name: 'Tudo fora do Simples' }));
+      expect(screen.getByText('Isso exigirá nova nota de teste.')).toBeInTheDocument();
+      fireEvent.click(saveBtn());
+      await waitFor(() => expect(saveFn).toHaveBeenCalled());
+      expect(saveFn.mock.calls[0][0].simples_apuracao).toBe('3');
     });
 
     it('chave de produção desligada: aviso fixo e nenhum botão de liberar produção', () => {

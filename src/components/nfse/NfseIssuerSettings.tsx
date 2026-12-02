@@ -68,7 +68,8 @@ function fromIssuer(i: NfseIssuer): FormState {
     special_regime: i.special_regime, service_code: i.service_code,
     iss_rate: i.iss_rate == null ? '' : String(i.iss_rate), default_description: i.default_description ?? '',
     approx_tax_rate: i.approx_tax_rate == null ? '' : String(i.approx_tax_rate),
-    simples_apuracao: i.simples_apuracao ?? '1',
+    // NULL (emissor da fase 1) fica '' = "não escolhido": só vira valor se o usuário escolher
+    simples_apuracao: i.simples_apuracao ?? '',
     send_patient_as_dest: i.send_patient_as_dest === true,
     app_emission_start_date: i.app_emission_start_date ?? '',
   };
@@ -88,7 +89,7 @@ export function applyPersonKind(f: FormState, kind: NfsePersonKind): FormState {
   return { ...f, person_kind: kind, tax_regime, simples_anexo: tax_regime === 'simples' ? f.simples_anexo : '' };
 }
 
-export function toInput(f: FormState): NfseIssuerInput {
+export function toInput(f: FormState, saved?: Pick<NfseIssuer, 'simples_apuracao'> | null): NfseIssuerInput {
   const isPf = f.person_kind === 'pf';
   const regime = f.person_kind === 'pfae' ? 'pf_contribuinte' : isPf ? 'pf_nao_contribuinte' : f.tax_regime;
   const rate = f.iss_rate.trim().replace(',', '.');
@@ -109,7 +110,11 @@ export function toInput(f: FormState): NfseIssuerInput {
     iss_rate: rate === '' ? null : Number(rate),
     default_description: f.default_description.trim() || null,
     approx_tax_rate: regime === 'simples' && approx !== '' ? Math.round(Number(approx) * 100) / 100 : null,
-    simples_apuracao: regime === 'simples' ? ((['1', '2', '3'] as const).find((v) => v === f.simples_apuracao) ?? '1') : null,
+    // Emissor existente com apuração NULL e nada escolhido: não envia (o guard do banco trata qualquer
+    // mudança nesse campo como dado fiscal e rebaixaria o status). O DPS já assume '1' quando é NULL.
+    simples_apuracao: regime !== 'simples' ? null
+      : (['1', '2', '3'] as const).find((v) => v === f.simples_apuracao)
+        ?? (saved && saved.simples_apuracao == null ? null : '1'),
     send_patient_as_dest: f.send_patient_as_dest,
     app_emission_start_date: f.app_emission_start_date || null,
   };
@@ -232,7 +237,8 @@ function NfseIssuerSettingsContent() {
   const holderInvalid = form.person_kind === 'pfae' && digits(form.holder_cpf).length !== 11;
   const isSimples = form.person_kind === 'pj' && form.tax_regime === 'simples';
   const rateInvalid = isSimples && approxRateInvalid(form.approx_tax_rate);
-  const cutoffLocked = productionEnabled && !!issuer;
+  // trava por emissor: só quando ESTE emissor já está em produção e a data já foi definida
+  const cutoffLocked = productionEnabled && issuer?.status === 'production' && !!issuer.app_emission_start_date;
   const cutoffBad = !cutoffLocked && cutoffInvalid(issuer?.app_emission_start_date ?? '', form.app_emission_start_date);
   const formInvalid = rateInvalid || cutoffBad || cityInvalid || docInvalid || holderInvalid || !form.legal_name.trim() || !/^\d{6}$/.test(form.service_code);
 
@@ -251,7 +257,7 @@ function NfseIssuerSettingsContent() {
 
   const handleSave = async () => {
     try {
-      await save.mutateAsync(toInput(form));
+      await save.mutateAsync(toInput(form, issuer));
       toast({ title: 'Salvo', description: 'Emissor de NFS-e salvo.' });
     } catch (e) {
       toast({ variant: 'destructive', title: 'Erro', description: nfseSaveErrorMessage(e) });

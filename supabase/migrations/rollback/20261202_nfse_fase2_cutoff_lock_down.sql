@@ -1,11 +1,14 @@
 -- ============================================================
 -- REVERSÃO de 20261202_nfse_fase2_cutoff_lock.sql (rodar à mão no SQL Editor).
 -- Volta nfse_issuers_status_guard ao texto exato de 20261202_nfse_fase2.sql §3
--- (sem o bloco da data de corte). Nada é gravado ou apagado.
+-- (sem o bloco da data de corte) e remove o trigger/função de INSERT. Nada é gravado ou apagado.
 -- Conferir: md5 de pg_get_functiondef('public.nfse_issuers_status_guard()'::regprocedure)
 -- tem que voltar ao def_guard_md5 mostrado pelo preflight.
 -- ============================================================
 BEGIN;
+
+DROP TRIGGER IF EXISTS nfse_issuers_cutoff_insert_guard ON public.nfse_issuers;
+DROP FUNCTION IF EXISTS public.nfse_issuers_cutoff_insert_guard();
 
 CREATE OR REPLACE FUNCTION public.nfse_issuers_status_guard()
 RETURNS trigger

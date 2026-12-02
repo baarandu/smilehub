@@ -5,22 +5,42 @@
 -- causa problema nos dois sentidos. Antecipar arrisca nota em dobro (pagamentos
 -- antigos já marcados voltam como pendentes); adiar deixa os pagamentos entre a
 -- data antiga e a nova sem como receber nota pelo app. Regras, no SERVIDOR:
---   1) chave de produção desligada: a data só muda para HOJE ou futuro
---      (data de São Paulo); qualquer mudança para o passado → NFSE_CUTOFF_PAST;
---   2) chave de produção ligada: o usuário final não muda a data
---      → NFSE_CUTOFF_LOCKED (alteração só pelo suporte, via SQL).
--- Manter o valor atual (sem mudança) sempre passa.
+--   1) a data só pode ser definida/mudada para HOJE ou futuro (data de São
+--      Paulo); qualquer outra → NFSE_CUTOFF_PAST. Vale no UPDATE e no INSERT.
+--      Manter o valor atual passa.
+--   2) trava por EMISSOR (a chave de produção é global, mas só o emissor que já
+--      está em 'production' congela): com nfse_production_enabled() E
+--      OLD.status = 'production' E data já definida (OLD não nulo), qualquer
+--      mudança → NFSE_CUTOFF_LOCKED, inclusive limpar. A PRIMEIRA definição
+--      (OLD nulo) e emissores que ainda não estão em produção seguem a regra 1,
+--      mesmo depois da liberação global: uma clínica nova nunca fica sem poder
+--      definir o corte.
+--   3) NFSE_CUTOFF_REQUIRED: emissor em 'production' nunca fica sem data de
+--      corte. Ir para 'production' com a data NULL, ou zerar a data de quem
+--      já está em produção, é recusado para TODOS os papéis (SQL direto
+--      incluído). Só vale com a chave ligada; com ela desligada quem recusa é
+--      NFSE_PRODUCTION_LOCKED (nfse_issuers_status_lock), que segue mandando.
+--      Consequência: definir a data pela UI só é possível antes da produção.
 --
--- Quem é "usuário final": o papel da sessão é authenticated/anon
--- (current_setting('role'): a PostgREST faz SET ROLE para o papel do JWT).
--- service_role (edge functions), postgres (SQL Editor) e o próprio backend
--- seguem podendo alterar de forma consciente. Não usamos current_user como em
--- nfse_documents_server_fields_guard porque este guard é SECURITY DEFINER
--- (precisa apagar nfse_issuer_credentials): ali current_user vira o dono da
--- função para todo mundo; o GUC 'role' continua sendo o papel de quem chamou.
+-- Quem pode mudar uma data travada: SÓ o caminho de SQL direto (SQL Editor /
+-- psql do suporte). Todo papel de API é recusado, service_role incluído:
+--   direto = role GUC em (NULL, '', 'none', 'postgres')
+--            E request.jwt.claims vazio
+--            E session_user <> 'authenticator' (toda requisição PostgREST,
+--            inclusive com a chave service, conecta como authenticator).
+-- A regra 1 (passado) usa só o primeiro critério (papel): scripts de
+-- verificação rodam no SQL Editor com claims setadas e precisam poder gravar
+-- datas antigas de fixture; nenhum papel de API passa por ele.
+-- Atenção ao testar a trava no SQL Editor: com claims JWT setadas na sessão a
+-- chamada NÃO é "direta" (limpe request.jwt.claims antes).
 --
--- Só recria nfse_issuers_status_guard (corpo de 20261202_nfse_fase2.sql §3
--- inalterado, mais o bloco da data de corte no início). O trigger não muda.
+-- Por que current_setting('role') e não current_user: o guard é SECURITY
+-- DEFINER (precisa apagar nfse_issuer_credentials), então current_user vira o
+-- dono da função para todo mundo; o GUC 'role' continua sendo o de quem chamou.
+--
+-- Recria nfse_issuers_status_guard (corpo de 20261202_nfse_fase2.sql §3
+-- inalterado, mais o bloco da data de corte no início; o trigger não muda) e
+-- cria um trigger BEFORE INSERT só para a regra 1.
 --
 -- Antes: tests/20261202_nfse_fase2_cutoff_lock_preflight.sql.
 -- Depois: tests/20261202_nfse_fase2_cutoff_lock_check.sql.
@@ -51,14 +71,31 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = ''
 AS $$
+DECLARE
+  v_role_direct boolean;
+  v_direct boolean;
 BEGIN
-  -- Data de corte: ver o cabeçalho da migration. Só o usuário final (JWT) é barrado.
-  IF NEW.app_emission_start_date IS DISTINCT FROM OLD.app_emission_start_date
-     AND COALESCE(current_setting('role', true), '') IN ('authenticated', 'anon') THEN
-    IF public.nfse_production_enabled() THEN
-      RAISE EXCEPTION 'NFSE_CUTOFF_LOCKED: data de corte travada após a liberação da produção'
-        USING ERRCODE = 'P0001';
-    ELSIF NEW.app_emission_start_date < (now() AT TIME ZONE 'America/Sao_Paulo')::date THEN
+  -- Corte obrigatório em produção (todos os papéis). Ver o cabeçalho.
+  IF NEW.status = 'production' AND NEW.app_emission_start_date IS NULL
+     AND public.nfse_production_enabled() THEN
+    RAISE EXCEPTION 'NFSE_CUTOFF_REQUIRED: defina a data de corte antes de liberar a produção do emissor'
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  -- Data de corte: ver o cabeçalho da migration.
+  IF NEW.app_emission_start_date IS DISTINCT FROM OLD.app_emission_start_date THEN
+    v_role_direct := COALESCE(current_setting('role', true), 'none') IN ('none', '', 'postgres');
+    v_direct := v_role_direct
+      AND COALESCE(current_setting('request.jwt.claims', true), '') = ''
+      AND session_user <> 'authenticator';
+    IF OLD.app_emission_start_date IS NOT NULL AND OLD.status = 'production'
+       AND public.nfse_production_enabled() THEN
+      IF NOT v_direct THEN
+        RAISE EXCEPTION 'NFSE_CUTOFF_LOCKED: data de corte travada após a liberação da produção'
+          USING ERRCODE = 'P0001';
+      END IF;
+    ELSIF NOT v_role_direct
+          AND NEW.app_emission_start_date < (now() AT TIME ZONE 'America/Sao_Paulo')::date THEN
       RAISE EXCEPTION 'NFSE_CUTOFF_PAST: a data de corte não pode ser anterior a hoje'
         USING ERRCODE = 'P0001';
     END IF;
@@ -100,5 +137,35 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public.nfse_issuers_status_guard() FROM PUBLIC, anon, authenticated;
+
+-- INSERT: mesma regra 1 (o emissor da conta nasce com a data, ou sem ela).
+CREATE OR REPLACE FUNCTION public.nfse_issuers_cutoff_insert_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF NEW.status = 'production' AND NEW.app_emission_start_date IS NULL
+     AND public.nfse_production_enabled() THEN
+    RAISE EXCEPTION 'NFSE_CUTOFF_REQUIRED: defina a data de corte antes de liberar a produção do emissor'
+      USING ERRCODE = 'P0001';
+  END IF;
+  IF NEW.app_emission_start_date IS NOT NULL
+     AND NOT (COALESCE(current_setting('role', true), 'none') IN ('none', '', 'postgres'))
+     AND NEW.app_emission_start_date < (now() AT TIME ZONE 'America/Sao_Paulo')::date THEN
+    RAISE EXCEPTION 'NFSE_CUTOFF_PAST: a data de corte não pode ser anterior a hoje'
+      USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.nfse_issuers_cutoff_insert_guard() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS nfse_issuers_cutoff_insert_guard ON public.nfse_issuers;
+CREATE TRIGGER nfse_issuers_cutoff_insert_guard
+  BEFORE INSERT ON public.nfse_issuers
+  FOR EACH ROW EXECUTE FUNCTION public.nfse_issuers_cutoff_insert_guard();
 
 COMMIT;
