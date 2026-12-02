@@ -21,6 +21,9 @@ export type DpsInput = {
     simplesOption: "1" | "2" | "3"; // opSimpNac: 1 não optante, 2 MEI, 3 ME/EPP
     // regApTribSN (só ME/EPP; obrigatório, E0166): 1 tudo pelo SN (padrão); 2 ISS por fora; 3 tudo por fora
     simplesApuracao?: "1" | "2" | "3";
+    // % aproximado de tributos (Lei 12.741). ME/EPP: alíquota efetiva do Simples (pTotTribSN).
+    // Obrigatório em produção para ME/EPP; no teste, ausente vira 0.00 (nota sem validade fiscal).
+    approxTaxRate?: number;
     specialRegime?: string; // regEspTrib, default "0" (nenhum); "5" = profissional autônomo
   };
   series: string; // até 5 dígitos
@@ -63,6 +66,36 @@ export function dpsId(i: Pick<DpsInput, "cityIbge" | "issuer" | "series" | "numb
 function brasiliaIso(d: Date): string {
   const local = new Date(d.getTime() - 3 * 3600_000);
   return local.toISOString().slice(0, 19) + "-03:00";
+}
+
+// totTrib conforme a situação no Simples (Anexo I: E0712 ME/EPP sem indTotTrib; E0713 não optante sem
+// indTotTrib/pTotTribSN; E0710 MEI sem pTotTribSN). Produção nunca recebe percentual inventado.
+function buildTotTrib(tot: Element, i: DpsInput, el: (p: Element, n: string, t?: string) => Element): void {
+  const opt = i.issuer.simplesOption;
+  if (opt === "2") {
+    el(tot, "indTotTrib", "0");
+    return;
+  }
+  if (opt === "1") {
+    if (i.environment === "production") {
+      throw new DpsInputError("não optante do Simples: tributos aproximados ainda não suportados em produção");
+    }
+    const p = el(tot, "pTotTrib");
+    for (const n of ["pTotTribFed", "pTotTribEst", "pTotTribMun"]) el(p, n, "0.00");
+    return;
+  }
+  const rate = i.issuer.approxTaxRate;
+  if (rate === undefined || rate === null) {
+    if (i.environment === "production") {
+      throw new DpsInputError("alíquota aproximada do Simples (pTotTribSN) obrigatória em produção");
+    }
+    el(tot, "pTotTribSN", "0.00");
+    return;
+  }
+  if (!Number.isFinite(rate) || rate < 0 || rate >= 100) {
+    throw new DpsInputError("alíquota aproximada do Simples deve estar entre 0 e 99,99");
+  }
+  el(tot, "pTotTribSN", rate.toFixed(2));
 }
 
 export function buildDpsXml(i: DpsInput): string {
@@ -118,7 +151,7 @@ export function buildDpsXml(i: DpsInput): string {
   const tribMun = el(trib, "tribMun");
   el(tribMun, "tribISSQN", "1");
   el(tribMun, "tpRetISSQN", "1");
-  el(el(trib, "totTrib"), "indTotTrib", "0");
+  buildTotTrib(el(trib, "totTrib"), i, el);
 
   return '<?xml version="1.0" encoding="UTF-8"?>' + new XMLSerializer().serializeToString(doc);
 }

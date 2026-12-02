@@ -32,7 +32,7 @@ Deno.test("DPS mínima é válida no XSD oficial v1.01", async () => {
 });
 
 Deno.test("environment define tpAmb (production=1, test=2)", () => {
-  assertStringIncludes(buildDpsXml({ ...SAMPLE, environment: "production" }), "<tpAmb>1</tpAmb>");
+  assertStringIncludes(buildDpsXml({ ...SAMPLE, environment: "production", issuer: { ...SAMPLE.issuer, approxTaxRate: 6 } }), "<tpAmb>1</tpAmb>");
   assertStringIncludes(buildDpsXml({ ...SAMPLE, environment: "test" }), "<tpAmb>2</tpAmb>");
 });
 
@@ -68,7 +68,7 @@ Deno.test("DPS de teste (tpAmb=2) valida no XSD da produção restrita e traz fi
 });
 
 Deno.test("DPS de produção (tpAmb=1) segue o leiaute atual: sem finNFSe e valida no XSD de produção", async () => {
-  const xml = buildDpsXml({ ...SAMPLE, environment: "production" });
+  const xml = buildDpsXml({ ...SAMPLE, environment: "production", issuer: { ...SAMPLE.issuer, approxTaxRate: 6 } });
   assertEquals(xml.includes("finNFSe"), false);
   const r = await validateXsd(xml, "dps");
   assertEquals(r.ok, true, r.stderr);
@@ -76,7 +76,7 @@ Deno.test("DPS de produção (tpAmb=1) segue o leiaute atual: sem finNFSe e vali
 
 Deno.test("Simples ME/EPP (opSimpNac 3): regApTribSN entre opSimpNac e regEspTrib (padrão 1; E0166)", async () => {
   for (const environment of ["test", "production"] as const) {
-    const xml = buildDpsXml({ ...SAMPLE, environment });
+    const xml = buildDpsXml({ ...SAMPLE, environment, issuer: { ...SAMPLE.issuer, approxTaxRate: 6 } });
     assert(/<opSimpNac>3<\/opSimpNac><regApTribSN>1<\/regApTribSN><regEspTrib>0<\/regEspTrib>/.test(xml));
     assertEquals((await validateXsd(xml)).ok, true);
   }
@@ -84,4 +84,29 @@ Deno.test("Simples ME/EPP (opSimpNac 3): regApTribSN entre opSimpNac e regEspTri
   assert(x2.includes("<regApTribSN>2</regApTribSN>"));
   const naoOptante = buildDpsXml({ ...SAMPLE, issuer: { ...SAMPLE.issuer, simplesOption: "1" } });
   assertEquals(naoOptante.includes("regApTribSN"), false);
+});
+
+Deno.test("totTrib por situação no Simples (E0712/E0713/E0710)", async () => {
+  // ME/EPP: pTotTribSN, nunca indTotTrib
+  const me = buildDpsXml({ ...SAMPLE, issuer: { ...SAMPLE.issuer, approxTaxRate: 15.5 } });
+  assert(me.includes("<totTrib><pTotTribSN>15.50</pTotTribSN></totTrib>"));
+  assertEquals(me.includes("indTotTrib"), false);
+  assertEquals((await validateXsd(me)).ok, true);
+  // ME/EPP no teste sem alíquota: 0.00 (nota sem validade fiscal)
+  assert(buildDpsXml(SAMPLE).includes("<pTotTribSN>0.00</pTotTribSN>"));
+  // MEI: indTotTrib, nunca pTotTribSN
+  const mei = buildDpsXml({ ...SAMPLE, issuer: { ...SAMPLE.issuer, simplesOption: "2" } });
+  assert(mei.includes("<totTrib><indTotTrib>0</indTotTrib></totTrib>"));
+  assertEquals((await validateXsd(mei)).ok, true);
+  // Não optante: nem indTotTrib nem pTotTribSN -> pTotTrib
+  const no = buildDpsXml({ ...SAMPLE, issuer: { ...SAMPLE.issuer, simplesOption: "1" } });
+  assert(no.includes("<pTotTrib><pTotTribFed>0.00</pTotTribFed><pTotTribEst>0.00</pTotTribEst><pTotTribMun>0.00</pTotTribMun></pTotTrib>"));
+  assertEquals(/indTotTrib|pTotTribSN/.test(no), false);
+  assertEquals((await validateXsd(no)).ok, true);
+});
+
+Deno.test("produção nunca declara tributos inventados: ME/EPP sem alíquota e não optante lançam", () => {
+  assertThrows(() => buildDpsXml({ ...SAMPLE, environment: "production" }), DpsInputError);
+  assertThrows(() => buildDpsXml({ ...SAMPLE, environment: "production", issuer: { ...SAMPLE.issuer, simplesOption: "1", approxTaxRate: 10 } }), DpsInputError);
+  assertThrows(() => buildDpsXml({ ...SAMPLE, issuer: { ...SAMPLE.issuer, approxTaxRate: 100 } }), DpsInputError);
 });
