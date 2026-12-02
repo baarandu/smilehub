@@ -30,6 +30,20 @@ class FakeQuery {
     this.filters.push((r) => r[col] === val);
     return this;
   }
+  /** Só `col.is.null` e `col.lt.<valor>` separados por vírgula (o que o código de produção usa). */
+  or(expr: string) {
+    const conds = expr.split(",").map((c) => {
+      const [col, op, ...rest] = c.split(".");
+      const val = rest.join(".");
+      return (r: Row) => {
+        if (op === "is" && val === "null") return r[col] == null;
+        if (op === "lt") return r[col] != null && Date.parse(String(r[col])) < Date.parse(val);
+        throw new Error("fake or(): condição não suportada");
+      };
+    });
+    this.filters.push((r) => conds.some((f) => f(r)));
+    return this;
+  }
   maybeSingle() {
     this.single = true;
     return this;

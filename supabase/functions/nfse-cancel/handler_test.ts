@@ -16,6 +16,7 @@ const ISSUER = "33333333-3333-4333-8333-333333333333";
 const OTHER_ISSUER = "44444444-4444-4444-8444-444444444444";
 const ADMIN = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const SECRETARY = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const ASSISTANT = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const DOC = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const OTHER_DOC = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 const KEY = encodeBase64(crypto.getRandomValues(new Uint8Array(32)));
@@ -30,15 +31,17 @@ async function seed(doc: Record<string, unknown> = {}) {
   const db = new FakeSupabase();
   db.users.set("tok-admin", { id: ADMIN });
   db.users.set("tok-sec", { id: SECRETARY });
+  db.users.set("tok-asst", { id: ASSISTANT });
   db.tables.clinic_users = [
     { user_id: ADMIN, clinic_id: CLINIC, role: "admin", roles: ["owner"] },
     { user_id: SECRETARY, clinic_id: CLINIC, role: "secretary", roles: null },
+    { user_id: ASSISTANT, clinic_id: CLINIC, role: "assistant", roles: null },
     { user_id: ADMIN, clinic_id: OTHER_CLINIC, role: "secretary", roles: ["secretary"] },
   ];
   const base = { document: "12345678000195", document_type: "cnpj", person_kind: "pj", city_ibge_code: "5002704" };
   db.tables.nfse_issuers = [
-    { id: ISSUER, clinic_id: CLINIC, status: "test_ok", ...base },
-    { id: OTHER_ISSUER, clinic_id: OTHER_CLINIC, status: "test_ok", ...base },
+    { id: ISSUER, clinic_id: CLINIC, kind: "account", status: "test_ok", ...base },
+    { id: OTHER_ISSUER, clinic_id: OTHER_CLINIC, kind: "account", status: "test_ok", ...base },
   ];
   db.tables.clinic_features = [
     { clinic_id: CLINIC, feature: "nfse" },
@@ -71,13 +74,24 @@ function req(opts: { token?: string; body?: unknown; raw?: string; method?: stri
   });
 }
 
-type Seen = { calls: number; chave?: string; gz?: string; env?: string; certPem?: string };
-async function run(db: FakeSupabase, r: Request, result: ApiResult<unknown> = { ok: true, status: 201, data: {} }) {
-  const seen: Seen = { calls: 0 };
-  const makeClient = (o: { env: "test"; certPem: string; keyPem: string }) => {
+type Seen = { calls: number; eventCalls: number; chave?: string; gz?: string; env?: string; certPem?: string; clients: number };
+async function run(
+  db: FakeSupabase,
+  r: Request,
+  result: ApiResult<unknown> = { ok: true, status: 201, data: {} },
+  eventResult: ApiResult<{ registered: boolean }> = { ok: true, status: 200, data: { registered: true } },
+) {
+  const seen: Seen = { calls: 0, eventCalls: 0, clients: 0 };
+  const makeClient = (o: { env: "test" | "production"; certPem: string; keyPem: string }) => {
+    seen.clients++;
     seen.env = o.env;
     seen.certPem = o.certPem;
     return {
+      getCancelEvent: (chave: string) => {
+        seen.eventCalls++;
+        seen.chave = chave;
+        return Promise.resolve(eventResult);
+      },
       postEvento: (chave: string, gz: string) => {
         seen.calls++;
         seen.chave = chave;
@@ -120,11 +134,11 @@ Deno.test("cancelamento feliz: canceled, canceled_at, motivo sanitizado; evento 
   assertFalse(r.out.includes("PRIVATE") || r.out.includes("<pedRegEvento"));
 });
 
-Deno.test("nota production: 400 production_disabled, cliente nunca chamado", async () => {
+Deno.test("nota production com chave desligada: 400 production_locked, cliente nunca chamado", async () => {
   const db = await seed({ environment: "production" });
   const r = await run(db, req({ token: "tok-admin" }));
   assertEquals(r.status, 400);
-  assertEquals(r.body, { code: "production_disabled" });
+  assertEquals(r.body, { code: "production_locked" });
   assertEquals(r.seen.calls, 0);
   assertEquals(doc(db).status, "issued");
 });
@@ -165,10 +179,10 @@ Deno.test("auth: 400 certificate_rejected, nota intacta", async () => {
 });
 
 for (const kind of ["timeout", "network", "uncertain", "unavailable"] as const) {
-  Deno.test(`${kind}: nunca cancela sem confirmação — issued, canceled_at nulo, 503 cancel_unconfirmed`, async () => {
+  Deno.test(`${kind}: nunca cancela sem confirmação — issued, canceled_at nulo, cancel_requested_at gravado, 202 cancel_unconfirmed`, async () => {
     const db = await seed();
     const r = await run(db, req({ token: "tok-admin" }), fail(kind, kind === "uncertain" ? 502 : kind === "unavailable" ? 503 : 0, { retryAfterSeconds: 10 }));
-    assertEquals(r.status, 503);
+    assertEquals(r.status, 202);
     assertEquals(r.body, {
       code: "cancel_unconfirmed",
       document_id: DOC,
@@ -178,7 +192,8 @@ for (const kind of ["timeout", "network", "uncertain", "unavailable"] as const) 
     assertEquals(doc(db).status, "issued");
     assertEquals(doc(db).canceled_at ?? null, null);
     assertEquals(doc(db).cancellation_reason ?? null, null);
-    assertFalse(db.updates.some((u) => u.table === "nfse_documents"));
+    assertEquals(doc(db).cancel_requested_at, NOW.toISOString());
+    assertEquals(doc(db).cancel_justificativa, "Nota de teste emitida com valor errado");
   });
 }
 
@@ -199,10 +214,15 @@ Deno.test("não-admin, nota de outra clínica e inexistente: mesmo 403", async (
   assertEquals(a.seen.calls + b.seen.calls + c.seen.calls, 0);
 });
 
-Deno.test("nota sem emissor (manual) também é 403", async () => {
+Deno.test("nota manual (issuer_id null) → 400 not_app_note, nada chamado nem alterado", async () => {
   const db = await seed({ issuer_id: null });
-  const r = await run(db, req({ token: "tok-admin" }));
-  assertEquals(r.status, 403);
+  for (const body of [{ action: "cancel", document_id: DOC, justificativa: JUST }, { action: "withdraw", document_id: DOC }, { action: "confirm_portal_cancel", document_id: DOC }]) {
+    const r = await run(db, req({ token: "tok-admin", body }));
+    assertEquals(r.status, 400, body.action);
+    assertEquals(r.body, { code: "not_app_note" });
+    assertEquals(r.seen.calls + r.seen.eventCalls, 0);
+  }
+  assertEquals(db.updates.length, 0);
 });
 
 Deno.test("401 sem token, 405 GET, 400 corpo ruim", async () => {
@@ -301,9 +321,169 @@ Deno.test("não confirmado com texto do governo: auditoria guarda gov_detail (�
   const r = await run(db, req({ token: "tok-admin" }), fail("uncertain", 500, {
     codes: [{ code: "HTTP_500", message: "" }, { code: "E0999", message: "Falha ao processar o evento" }],
   }));
-  assertEquals(r.status, 503);
+  assertEquals(r.status, 202);
   assertEquals(doc(db).status, "issued");
   await new Promise((res) => setTimeout(res, 0));
   const a = db.tables.audit_logs.find((x) => x.action === "NFSE_TEST_CANCEL");
   assertEquals((a?.new_data as Record<string, unknown>)?.gov_detail, "E0999: Falha ao processar o evento");
+});
+
+// ---- Fase 2: cancel (500 erro[]), withdraw, confirm_portal_cancel, papéis ----
+const act = (action: string, extra: Record<string, unknown> = {}) => ({ action, document_id: DOC, ...extra });
+
+Deno.test("cancel com 500 erro[] → issued + cancel_requested_at, 202 cancel_unconfirmed", async () => {
+  const db = await seed();
+  const r = await run(db, req({ token: "tok-admin", body: act("cancel", { justificativa: JUST }) }), fail("uncertain", 500, { codes: [{ code: "HTTP_500", message: "" }] }));
+  assertEquals(r.status, 202);
+  assertEquals(r.body.code, "cancel_unconfirmed");
+  assertEquals(doc(db).status, "issued");
+  assertEquals(doc(db).canceled_at ?? null, null);
+  assertEquals(doc(db).cancel_requested_at, NOW.toISOString());
+});
+
+Deno.test("cancel: nota que deixou de ser issued antes da leitura → not_cancelable, nunca sobrescreve", async () => {
+  const db = await seed();
+  const orig = db.from.bind(db);
+  // deno-lint-ignore no-explicit-any
+  (db as any).from = (t: string) => {
+    if (t === "nfse_documents") doc(db).status = "superseded_by_race";
+    return orig(t);
+  };
+  // a leitura inicial já vê o status trocado → not_cancelable, nenhuma chamada ao governo
+  const r = await run(db, req({ token: "tok-admin", body: act("cancel", { justificativa: JUST }) }));
+  assertEquals(r.status, 400);
+  assertEquals(r.seen.calls, 0);
+  assertEquals(doc(db).status, "superseded_by_race");
+});
+
+Deno.test("withdraw de queued parada há 10 min → withdrawn", async () => {
+  const db = await seed({ status: "queued", access_key: null, last_attempt_at: new Date(NOW.getTime() - 600_000).toISOString() });
+  const r = await run(db, req({ token: "tok-admin", body: act("withdraw") }));
+  assertEquals(r.status, 200);
+  assertEquals(r.body, { document_id: DOC, status: "withdrawn" });
+  assertEquals(doc(db).status, "withdrawn");
+  assertEquals(doc(db).rejection_message, "Retirada antes do envio");
+  assertEquals(r.seen.clients + r.seen.calls + r.seen.eventCalls, 0);
+});
+
+Deno.test("withdraw de queued nunca tentada (last_attempt_at nulo) → withdrawn, nenhuma chamada ao cliente", async () => {
+  const db = await seed({ status: "queued", access_key: null });
+  const r = await run(db, req({ token: "tok-admin", body: act("withdraw") }));
+  assertEquals(r.status, 200);
+  assertEquals(doc(db).status, "withdrawn");
+  assertEquals(r.seen.clients + r.seen.calls + r.seen.eventCalls, 0);
+});
+
+Deno.test("withdraw de queued reivindicada há 30 s → 409 not_withdrawable_in_flight", async () => {
+  const db = await seed({ status: "queued", access_key: null, last_attempt_at: new Date(NOW.getTime() - 30_000).toISOString() });
+  const r = await run(db, req({ token: "tok-admin", body: act("withdraw") }));
+  assertEquals(r.status, 409);
+  assertEquals(r.body, { code: "not_withdrawable_in_flight" });
+  assertEquals(doc(db).status, "queued");
+});
+
+Deno.test("withdraw de pending_check/processing/issued → 409 not_withdrawable", async () => {
+  for (const status of ["pending_check", "processing", "issued"]) {
+    const db = await seed({ status, last_attempt_at: new Date(NOW.getTime() - 600_000).toISOString() });
+    const r = await run(db, req({ token: "tok-admin", body: act("withdraw") }));
+    assertEquals(r.status, 409, status);
+    assertEquals(r.body, { code: "not_withdrawable" });
+    assertEquals(doc(db).status, status);
+    assertEquals(r.seen.clients, 0);
+  }
+});
+
+Deno.test("withdraw: atualização condicional (status e janela de 120 s no UPDATE)", async () => {
+  const db = await seed({ status: "queued", access_key: null, last_attempt_at: new Date(NOW.getTime() - 600_000).toISOString() });
+  // alguém reivindica a nota entre a leitura e o update: o UPDATE não pode acertar nenhuma linha
+  const orig = db.from.bind(db);
+  let reads = 0;
+  // deno-lint-ignore no-explicit-any
+  (db as any).from = (t: string) => {
+    const q = orig(t) as unknown as { maybeSingle: () => unknown };
+    if (t === "nfse_documents") {
+      const m = q.maybeSingle.bind(q);
+      q.maybeSingle = () => {
+        reads++;
+        const res = m();
+        if (reads === 1) {
+          return Promise.resolve(res).then((v) => {
+            doc(db).last_attempt_at = NOW.toISOString();
+            return v;
+          });
+        }
+        return res;
+      };
+    }
+    return q;
+  };
+  const r = await run(db, req({ token: "tok-admin", body: act("withdraw") }));
+  assertEquals(r.status, 409);
+  assertEquals(r.body, { code: "not_withdrawable_in_flight" });
+  assertEquals(doc(db).status, "queued");
+});
+
+Deno.test("confirm_portal_cancel com evento 404 → 409 cancel_not_found, status issued", async () => {
+  const db = await seed();
+  const r = await run(db, req({ token: "tok-admin", body: act("confirm_portal_cancel") }), undefined, { ok: true, status: 404, data: { registered: false } });
+  assertEquals(r.status, 409);
+  assertEquals(r.body, { code: "cancel_not_found" });
+  assertEquals(doc(db).status, "issued");
+  assertEquals(db.updates.length, 0);
+  assertEquals(r.seen.eventCalls, 1);
+  assertEquals(r.seen.calls, 0);
+});
+
+Deno.test("confirm_portal_cancel com evento 200 → canceled", async () => {
+  const db = await seed({ cancel_justificativa: "Nota emitida com valor errado" });
+  const r = await run(db, req({ token: "tok-admin", body: act("confirm_portal_cancel") }));
+  assertEquals(r.status, 200);
+  assertEquals(r.body, { document_id: DOC, status: "canceled" });
+  assertEquals(doc(db).status, "canceled");
+  assertEquals(doc(db).canceled_at, NOW.toISOString());
+  assertEquals(doc(db).cancellation_reason, "Nota emitida com valor errado");
+  assertEquals(r.seen.calls, 0);
+});
+
+Deno.test("confirm_portal_cancel com timeout/5xx/rede → 503, nota issued, nada muda", async () => {
+  for (const kind of ["timeout", "network", "uncertain", "unavailable"] as const) {
+    const db = await seed();
+    const r = await run(db, req({ token: "tok-admin", body: act("confirm_portal_cancel") }), undefined, fail(kind, 500));
+    assertEquals(r.status, 503, kind);
+    assertEquals(r.body.code, "cancel_check_failed");
+    assertEquals(doc(db).status, "issued");
+    assertEquals(db.updates.length, 0);
+  }
+});
+
+Deno.test("confirm_portal_cancel de nota que não está issued → 400 not_cancelable; production travada → 400 production_locked", async () => {
+  const a = await seed({ status: "queued", access_key: null });
+  assertEquals((await run(a, req({ token: "tok-admin", body: act("confirm_portal_cancel") }))).body, { code: "not_cancelable" });
+  const b = await seed({ environment: "production" });
+  const r = await run(b, req({ token: "tok-admin", body: act("confirm_portal_cancel") }));
+  assertEquals(r.body, { code: "production_locked" });
+  assertEquals(r.seen.eventCalls, 0);
+});
+
+Deno.test("assistant → 403 em cancel/withdraw/confirm, idêntico ao 403 de nota alheia", async () => {
+  const db = await seed({ status: "queued" });
+  const alheia = await run(db, req({ token: "tok-admin", body: { action: "withdraw", document_id: OTHER_DOC } }));
+  for (const body of [act("cancel", { justificativa: JUST }), act("withdraw"), act("confirm_portal_cancel")]) {
+    const r = await run(db, req({ token: "tok-asst", body }));
+    assertEquals(r.status, 403, String(body.action));
+    assertEquals(r.text, alheia.text);
+    assertEquals(r.seen.clients + r.seen.calls + r.seen.eventCalls, 0);
+  }
+  assertEquals(db.updates.length, 0);
+});
+
+Deno.test("action desconhecida → 400 bad_request", async () => {
+  const db = await seed();
+  assertEquals((await run(db, req({ token: "tok-admin", body: act("explode") }))).status, 400);
+});
+
+Deno.test("logs de withdraw/confirm sem CPF, XML ou corpos", async () => {
+  const db = await seed();
+  const r = await run(db, req({ token: "tok-admin", body: act("confirm_portal_cancel") }), undefined, fail("uncertain", 500, { codes: [{ code: "E1", message: "12345678901 <xml>" }] }));
+  assertFalse(r.out.includes("12345678901") || r.out.includes("<xml"));
 });
