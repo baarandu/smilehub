@@ -44,3 +44,24 @@ describe('nfseErrorMessage: fase 2', () => {
     expect(nfseErrorMessage({ code: 'cancel_unconfirmed' })).toMatch(/verificação/);
   });
 });
+
+describe('nfseErrorMessage: todo código dos handlers tem mensagem própria', () => {
+  // nfse-emit, nfse-recover, nfse-cancel, nfse-verify, nfse-certificate + bloqueios/problemas do preview
+  const HANDLER_CODES = [
+    'bad_file', 'bad_request', 'cancel_check_failed', 'cancel_not_found', 'cancel_rejected', 'cancel_unconfirmed',
+    'certificate_rejected', 'city_missing', 'client_config', 'dest_unsupported_in_production', 'document_mismatch',
+    'expired', 'forbidden', 'future_competence', 'government_unavailable', 'internal_error', 'invalid_amount',
+    'invalid_input', 'invalid_justificativa', 'method_not_allowed', 'no_certificate', 'not_app_note',
+    'not_cancelable', 'not_due', 'not_verified', 'not_withdrawable', 'not_withdrawable_in_flight',
+    'production_disabled', 'production_locked', 'taker_override_required_in_test', 'too_many_attempts',
+    'unauthorized', 'verify_rejected', 'wrong_password', 'note_rejected', 'not_yet_valid', 'no_client_auth',
+    // reserva / blocks
+    'external_note', 'before_cutoff', 'cutoff_not_set', 'patient_credit', 'payment_date_missing', 'not_income',
+    'active_note',
+    // problems do tomador
+    'taker_document_missing', 'taker_document_invalid', 'taker_name_missing',
+  ];
+  it.each(HANDLER_CODES)('%s não cai na mensagem genérica', (code) => {
+    expect(nfseErrorMessage({ code })).not.toMatch(/^Não foi possível concluir/);
+  });
+});

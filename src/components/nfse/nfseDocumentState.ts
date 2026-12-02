@@ -47,3 +47,16 @@ export function isQueueStale(d: Doc, now: Date): boolean {
 export function canDeleteFromApp(d: Pick<NfseDocument, 'issuer_id'>): boolean {
   return d.issuer_id === null || d.issuer_id === undefined;
 }
+
+/**
+ * Nota que "existe" para o pagamento/dente e entra em exportação e contagem de existência: mesma regra do SQL
+ * (issued/substituted). Em andamento, rejeitada e retirada ficam de fora; cancelada também.
+ */
+export function isExistingNote(d: Pick<Doc, 'status'>): boolean {
+  return d.status === 'issued' || d.status === 'substituted';
+}
+
+/** Entra no pacote mensal e nos totais (emitida, substituída ou cancelada). Em andamento/rejeitada/retirada não. */
+export function isCountedNote(d: Pick<Doc, 'status'>): boolean {
+  return d.status === 'issued' || d.status === 'substituted' || d.status === 'canceled';
+}

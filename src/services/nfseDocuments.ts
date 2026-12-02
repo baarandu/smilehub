@@ -1,6 +1,7 @@
 import { supabase } from '@/lib/supabase';
 import { getClinicContext } from './clinicContext';
 import { buildCsv } from '@/utils/csv';
+import { isCountedNote, isExistingNote } from '@/components/nfse/nfseDocumentState';
 import {
   invokeNfse,
   normalizeCancel,
@@ -31,18 +32,17 @@ const PRODUCTION = 'production';
 
 // Mesma regra da lista "sem NFS-e" no SQL: só 'issued'/'substituted' em produção contam como "tem nota".
 const EXISTS_STATUSES = ['issued', 'substituted'];
-// Listagens e pacote mensal: notas sem resultado definitivo (processing, pending_check, queued, rejected,
-// withdrawn) ficam fora do ZIP e dos totais.
-const LISTED_STATUSES = ['issued', 'canceled', 'substituted'];
 // Índice "uma nota ativa por pagamento" (migration da fase 2).
 const ACTIVE_INDEX = 'nfse_documents_one_active_per_payment';
 const ACTIVE_STATUSES = ['processing', 'pending_check', 'queued', 'issued'];
 
+const NOTHING_CHANGED = 'Nenhuma nota foi alterada. Atualize a tela e tente novamente.';
 const APP_NOTE_LOCKED = 'Notas emitidas pelo sistema não podem ser alteradas ou excluídas por aqui.';
 
 async function assertNotAppNote(id: string): Promise<void> {
   // nfse_documents ainda não está em types/database.ts
-  const { data } = await (supabase as any).from('nfse_documents').select('issuer_id').eq('id', id).maybeSingle();
+  const { data, error } = await (supabase as any).from('nfse_documents').select('issuer_id').eq('id', id).maybeSingle();
+  if (error) throw error; // falha fechada: sem saber se é nota do app, não escreve
   if ((data as { issuer_id?: string | null } | null)?.issuer_id) throw new Error(APP_NOTE_LOCKED);
 }
 
@@ -66,6 +66,7 @@ async function uploadFile(path: string, file: File): Promise<string> {
  * listada e com os arquivos no ZIP).
  */
 export function summarizeNfseDocs(docs: Array<{ status: string; service_value: number | string }>) {
+  // queued/pending_check/processing/rejected/withdrawn não entram em nenhum total.
   const issued = docs.filter((d) => d.status === 'issued');
   return {
     issuedCount: issued.length,
@@ -144,16 +145,6 @@ export const nfseDocumentsService = {
       );
     }
 
-    if (input.budget_id != null && input.tooth_index != null) {
-      await supabase
-        .from('nfse_documents')
-        .delete()
-        .eq('clinic_id', clinicId)
-        .eq('budget_id', input.budget_id)
-        .eq('tooth_index', input.tooth_index)
-        .eq('issued_externally', true);
-    }
-
     const { data, error } = await supabase
       .from('nfse_documents')
       .insert({
@@ -180,11 +171,24 @@ export const nfseDocumentsService = {
     if (error) {
       // Os arquivos já subiram; sem a nota eles ficariam órfãos no storage.
       const uploaded = [xml_url, pdf_url].filter(Boolean) as string[];
-      if (uploaded.length > 0) await supabase.storage.from(BUCKET).remove(uploaded);
+      if (uploaded.length > 0) {
+        try { await supabase.storage.from(BUCKET).remove(uploaded); } catch { /* não mascara o erro do insert */ }
+      }
       if (isActiveIndexViolation(error)) {
         throw new Error(await activeNoteMessage(clinicId, input.financial_transaction_id ?? null));
       }
       throw error;
+    }
+
+    // Só depois do insert: se ele falhar (ex.: nota ativa no pagamento), a marcação externa continua valendo.
+    if (input.budget_id != null && input.tooth_index != null) {
+      await supabase
+        .from('nfse_documents')
+        .delete()
+        .eq('clinic_id', clinicId)
+        .eq('budget_id', input.budget_id)
+        .eq('tooth_index', input.tooth_index)
+        .eq('issued_externally', true);
     }
     return data as NfseDocument;
   },
@@ -195,7 +199,6 @@ export const nfseDocumentsService = {
       .select('*')
       .eq('patient_id', patientId)
       .eq('environment', PRODUCTION)
-      .in('status', LISTED_STATUSES)
       .order('issue_date', { ascending: false });
     if (error) throw error;
     return (data || []) as NfseDocument[];
@@ -223,7 +226,6 @@ export const nfseDocumentsService = {
       .select('*, patient:patients(name)')
       .eq('clinic_id', clinicId)
       .eq('environment', PRODUCTION)
-      .in('status', LISTED_STATUSES)
       .gte('issue_date', start)
       .lte('issue_date', end)
       .order('issue_date', { ascending: false });
@@ -324,8 +326,10 @@ export const nfseDocumentsService = {
       payload.substituted_by_id = options.substituted_by_id;
     }
     await assertNotAppNote(id);
-    const { error } = await supabase.from('nfse_documents').update(payload).eq('id', id).is('issuer_id', null);
+    const { data: rows, error } = await supabase
+      .from('nfse_documents').update(payload).eq('id', id).is('issuer_id', null).select('id');
     if (error) throw error;
+    if (!rows || rows.length === 0) throw new Error(NOTHING_CHANGED);
   },
 
   async markIssuedExternally(input: MarkExternalNfseInput): Promise<NfseDocument> {
@@ -421,13 +425,16 @@ export const nfseDocumentsService = {
       .eq('id', id)
       .single();
 
+    // Linha primeiro: arquivos só saem do storage depois que a nota foi realmente apagada.
+    const { data: rows, error } = await supabase
+      .from('nfse_documents').delete().eq('id', id).is('issuer_id', null).select('id');
+    if (error) throw error;
+    if (!rows || rows.length === 0) throw new Error(NOTHING_CHANGED);
+
     const paths = [existing?.xml_url, existing?.pdf_url].filter(Boolean) as string[];
     if (paths.length > 0) {
       await supabase.storage.from(BUCKET).remove(paths);
     }
-
-    const { error } = await supabase.from('nfse_documents').delete().eq('id', id).is('issuer_id', null);
-    if (error) throw error;
   },
 
   // ---- Emissão pelo app. Todo 2xx é lido pelo CORPO (R8): 202 nunca vira "emitida"/"cancelada". ----
@@ -521,7 +528,8 @@ export const nfseDocumentsService = {
    * Returns a Blob ready to be saved.
    */
   async downloadMonthlyBundle(year: number, month: number): Promise<Blob> {
-    const docs = await this.listByMonth(year, month);
+    // A lista traz todos os status; ZIP, CSV e resumo só levam notas com resultado definitivo.
+    const docs = (await this.listByMonth(year, month)).filter(isCountedNote);
     const { default: JSZip } = await import('jszip');
     const zip = new JSZip();
     const folder = zip.folder(`NFSe_${year}_${String(month).padStart(2, '0')}`);
@@ -543,7 +551,7 @@ export const nfseDocumentsService = {
       }
     }
 
-    const activeDocs = docs.filter((d) => d.status !== 'canceled');
+    const activeDocs = docs.filter(isExistingNote);
     folder.file(
       `_notas_fiscais_${year}_${String(month).padStart(2, '0')}.csv`,
       buildCsv([

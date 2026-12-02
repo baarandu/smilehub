@@ -15,6 +15,7 @@ import {
   useNfseByMonth, usePaymentsWithoutNfse, useUpdateNfseStatus, useDeleteNfse, useCreateNfse,
 } from '@/hooks/useNfseDocuments';
 import { NfseUploadDialog } from '@/components/nfse/NfseUploadDialog';
+import { isCountedNote, isExistingNote } from '@/components/nfse/nfseDocumentState';
 import { NfseStatusBadge } from '@/components/nfse/NfseStatusBadge';
 import { nfseDocumentsService } from '@/services/nfseDocuments';
 import { formatMoney, formatDisplayDate } from '@/utils/budgetUtils';
@@ -270,7 +271,7 @@ function NfseMonthList({ year, month }: { year: number; month: number }) {
   const totals = useMemo(() => {
     const active = docs.filter((d) => d.status === 'issued');
     return {
-      total: docs.length,
+      total: docs.filter(isCountedNote).length,
       issued: active.length,
       canceled: docs.filter((d) => d.status === 'canceled').length,
       substituted: docs.filter((d) => d.status === 'substituted').length,
@@ -297,7 +298,7 @@ function NfseMonthList({ year, month }: { year: number; month: number }) {
   };
 
   const handleExportMonthCsv = () => {
-    const activeDocs = docs.filter((doc) => doc.status !== 'canceled');
+    const activeDocs = docs.filter(isExistingNote);
     if (activeDocs.length === 0) { toast({ title: 'Nenhum dado para exportar' }); return; }
 
     downloadCsv(

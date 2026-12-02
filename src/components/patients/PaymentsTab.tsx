@@ -1,3 +1,4 @@
+import { isExistingNote } from '@/components/nfse/nfseDocumentState';
 import { useState, useEffect, useRef } from 'react';
 import { CreditCard, CheckCircle, Calculator, Clock, Calendar, AlertCircle, Banknote, Smartphone, MoreHorizontal, X, FilePlus2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -96,7 +97,7 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
       (n) =>
         n.budget_id === item.budgetId &&
         n.tooth_index === item.toothIndex &&
-        n.status !== 'canceled' &&
+        isExistingNote(n) &&
         !n.issued_externally,
     );
 
@@ -105,7 +106,7 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
       (n) =>
         n.budget_id === item.budgetId &&
         n.tooth_index === item.toothIndex &&
-        n.status !== 'canceled' &&
+        isExistingNote(n) &&
         n.issued_externally,
     );
 

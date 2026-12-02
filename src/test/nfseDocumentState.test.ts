@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  nfseOrigin, isActive, isInFlight, verifyAvailableAt, isQueueStale, canDeleteFromApp,
+  nfseOrigin, isActive, isInFlight, verifyAvailableAt, isQueueStale, canDeleteFromApp, isExistingNote, isCountedNote,
 } from '@/components/nfse/nfseDocumentState';
 
 describe('nfseOrigin', () => {
@@ -69,5 +69,19 @@ describe('canDeleteFromApp', () => {
   it('só sem issuer_id', () => {
     expect(canDeleteFromApp({ issuer_id: null })).toBe(true);
     expect(canDeleteFromApp({ issuer_id: 'i' })).toBe(false);
+  });
+});
+
+describe('isExistingNote / isCountedNote', () => {
+  it("PaymentsTab: nota queued no pagamento não conta como 'nota emitida'", () => {
+    for (const status of ['queued', 'pending_check', 'processing', 'rejected', 'withdrawn', 'canceled']) {
+      expect(isExistingNote({ status } as never), status).toBe(false);
+    }
+    expect(isExistingNote({ status: 'issued' } as never)).toBe(true);
+    expect(isExistingNote({ status: 'substituted' } as never)).toBe(true);
+  });
+  it('contadas: emitida, substituída e cancelada; em andamento/rejeitada/retirada não', () => {
+    expect(['issued', 'substituted', 'canceled'].every((status) => isCountedNote({ status } as never))).toBe(true);
+    expect(['queued', 'pending_check', 'processing', 'rejected', 'withdrawn'].some((status) => isCountedNote({ status } as never))).toBe(false);
   });
 });

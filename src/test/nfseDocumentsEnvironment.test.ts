@@ -11,7 +11,11 @@ const { queries, mockFrom, mockRpc, responses, overrides } = vi.hoisted(() => {
   const queries: Query[] = [];
   const responses: Record<string, unknown> = {};
   // Resultados específicos por tabela para single/maybeSingle (padrão: null / {id:'new'}).
-  const overrides: { single?: Record<string, unknown>; maybeSingle?: Record<string, unknown> } = {};
+  const overrides: {
+    single?: Record<string, unknown>;
+    maybeSingle?: Record<string, unknown>;
+    maybeSingleError?: Record<string, unknown>;
+  } = {};
 
   const mockFrom = (table: string) => {
     const query: Query = { table, calls: [] };
@@ -31,7 +35,10 @@ const { queries, mockFrom, mockRpc, responses, overrides } = vi.hoisted(() => {
     }
     builder.maybeSingle = () => {
       query.calls.push({ method: 'maybeSingle', args: [] });
-      return Promise.resolve({ data: overrides.maybeSingle?.[table] ?? null, error: null });
+      return Promise.resolve({
+        data: overrides.maybeSingle?.[table] ?? null,
+        error: overrides.maybeSingleError?.[table] ?? null,
+      });
     };
     builder.single = () => {
       query.calls.push({ method: 'single', args: [] });
@@ -96,6 +103,7 @@ describe('nfseDocumentsService — só notas de produção', () => {
     for (const k of Object.keys(responses)) delete responses[k];
     delete overrides.single;
     delete overrides.maybeSingle;
+    delete overrides.maybeSingleError;
   });
 
   it('listByMonth filtra environment=production', async () => {
@@ -173,14 +181,71 @@ describe('nfseDocumentsService — só notas de produção', () => {
     }
   });
 
-  it('listByMonth, listByPatient e o pacote mensal só pedem notas issued/canceled/substituted', async () => {
-    responses.nfse_documents = [];
-    await nfseDocumentsService.listByMonth(2026, 11);
+  const row = (status: string, extra: Record<string, unknown> = {}) => ({
+    id: status, status, invoice_number: `N-${status}`, issue_date: '2026-11-10', service_value: 10,
+    dentist_id: null, patient: null, xml_url: null, pdf_url: null, ...extra,
+  });
+
+  it('listByMonth devolve notas na fila/verificando', async () => {
+    responses.nfse_documents = [row('queued'), row('pending_check'), row('rejected'), row('issued')];
+    const docs = await nfseDocumentsService.listByMonth(2026, 11);
+    expect(docs.map((d) => d.status)).toEqual(['queued', 'pending_check', 'rejected', 'issued']);
+    expect(nfseReads().every((q) => !inStatuses(q))).toBe(true);
     await nfseDocumentsService.listByPatient('p');
-    await expect(nfseDocumentsService.downloadMonthlyBundle(2026, 11)).rejects.toThrow();
-    const reads = nfseReads();
-    expect(reads.length).toBeGreaterThanOrEqual(3);
-    for (const q of reads) expect(inStatuses(q)).toEqual(['issued', 'canceled', 'substituted']);
+    expect(nfseReads().every((q) => !inStatuses(q))).toBe(true);
+  });
+
+  it('ZIP e totais ignoram queued/pending_check/rejected/withdrawn', async () => {
+    responses.nfse_documents = ['queued', 'pending_check', 'processing', 'rejected', 'withdrawn', 'issued', 'canceled']
+      .map((s) => row(s));
+    const blob = await nfseDocumentsService.downloadMonthlyBundle(2026, 11);
+    const { default: JSZip } = await import('jszip');
+    const zip = await JSZip.loadAsync(blob);
+    const names = Object.keys(zip.files);
+    const csv = await zip.file(names.find((n) => n.endsWith('.csv'))!)!.async('string');
+    const summary = await zip.file(names.find((n) => n.endsWith('_resumo.txt'))!)!.async('string');
+    expect(csv).toContain('N-issued');
+    for (const s of ['queued', 'pending_check', 'processing', 'rejected', 'withdrawn', 'canceled']) {
+      expect(csv, s).not.toContain(`N-${s}`);
+    }
+    expect(summary).toContain('Total de notas no periodo: 2');
+    expect(summary).toContain('Notas emitidas: 1');
+  });
+
+  it('upload com 23505 de nota ativa não apaga a marcação externa', async () => {
+    overrides.single = {
+      nfse_documents: { data: null, error: { code: '23505', message: 'violates "nfse_documents_one_active_per_payment"' } },
+    };
+    await expect(
+      nfseDocumentsService.create({
+        invoice_number: '9', issue_date: '2026-11-10', service_value: 1, patient_id: 'p', dentist_id: 'd',
+        budget_id: 'b1', tooth_index: 0, financial_transaction_id: 'tx-1',
+      }),
+    ).rejects.toThrow('já tem uma nota ativa');
+    expect(queries.some((q) => q.calls.some((c) => c.method === 'delete'))).toBe(false);
+  });
+
+  it('upload com sucesso apaga a marcação externa só depois do insert', async () => {
+    await nfseDocumentsService.create({
+      invoice_number: '9', issue_date: '2026-11-10', service_value: 1, patient_id: 'p', dentist_id: 'd',
+      budget_id: 'b1', tooth_index: 0,
+    });
+    const idx = (m: string) => queries.findIndex((q) => q.calls.some((c) => c.method === m));
+    expect(idx('insert')).toBeGreaterThanOrEqual(0);
+    expect(idx('delete')).toBeGreaterThan(idx('insert'));
+  });
+
+  it('pré-checagem com erro de leitura falha fechada, sem escrever', async () => {
+    overrides.maybeSingle = { nfse_documents: undefined };
+    overrides.maybeSingleError = { nfse_documents: { message: 'boom' } };
+    await expect(nfseDocumentsService.updateStatus('doc-1', 'canceled')).rejects.toMatchObject({ message: 'boom' });
+    expect(queries.some((q) => q.calls.some((c) => ['update', 'delete'].includes(c.method)))).toBe(false);
+  });
+
+  it('escrita que afeta 0 linhas lança em vez de reportar sucesso', async () => {
+    responses.nfse_documents = [];
+    await expect(nfseDocumentsService.updateStatus('doc-1', 'canceled')).rejects.toThrow('Nenhuma nota foi alterada');
+    await expect(nfseDocumentsService.delete('doc-1')).rejects.toThrow('Nenhuma nota foi alterada');
   });
 
   it('delete e updateStatus recusam nota do app (issuer_id preenchido) sem tocar no banco', async () => {
@@ -192,6 +257,7 @@ describe('nfseDocumentsService — só notas de produção', () => {
   });
 
   it('delete e updateStatus de nota manual filtram issuer_id IS NULL na própria escrita', async () => {
+    responses.nfse_documents = [{ id: 'x' }];
     await nfseDocumentsService.delete('doc-1');
     await nfseDocumentsService.updateStatus('doc-2', 'canceled');
     const writes = queries.filter((q) => q.calls.some((c) => ['update', 'delete'].includes(c.method)));

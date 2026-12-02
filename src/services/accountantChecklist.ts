@@ -1,5 +1,6 @@
 import { supabase } from '@/lib/supabase';
 import { getClinicContext } from './clinicContext';
+import { isExistingNote } from '@/components/nfse/nfseDocumentState';
 import { nfseDocumentsService } from './nfseDocuments';
 import { productionReportService } from './productionReport';
 import { buildCsv } from '@/utils/csv';
@@ -165,7 +166,7 @@ export const accountantChecklistService = {
     // 1) NFS-e
     try {
       const nfseDocs = await nfseDocumentsService.listByMonth(year, month);
-      const activeNfseDocs = nfseDocs.filter((doc) => doc.status !== 'canceled');
+      const activeNfseDocs = nfseDocs.filter(isExistingNote);
       folder.file(
         `Notas_Fiscais_NFSe_${year}_${String(month).padStart(2, '0')}.csv`,
         buildCsv([

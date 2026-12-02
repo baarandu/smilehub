@@ -11,6 +11,20 @@ vi.mock('@/services/nfseIssuers', () => ({
   },
 }));
 
+vi.mock('@/services/nfseDocuments', () => ({
+  nfseDocumentsService: {
+    preview: vi.fn().mockRejectedValue(new Error('x')),
+    emit: vi.fn().mockRejectedValue(new Error('x')),
+    recover: vi.fn().mockRejectedValue(new Error('x')),
+    cancelAppNote: vi.fn().mockRejectedValue(new Error('x')),
+    withdraw: vi.fn().mockRejectedValue(new Error('x')),
+    confirmPortalCancel: vi.fn().mockRejectedValue(new Error('x')),
+  },
+}));
+
+import {
+  useCancelAppNfse, useConfirmPortalCancelNfse, useEmitNfse, useRecoverNfse, useWithdrawNfse,
+} from '@/hooks/useNfseDocuments';
 import { useCancelNfseTest, useEmitNfseTest, useVerifyNfseIssuer } from '@/hooks/useNfseIssuer';
 
 describe('mutações de NFS-e não disparam o toast global "Erro inesperado"', () => {
@@ -18,6 +32,11 @@ describe('mutações de NFS-e não disparam o toast global "Erro inesperado"', (
     ['verify', () => useVerifyNfseIssuer('c1'), 'i1'],
     ['emit', () => useEmitNfseTest('c1'), {}],
     ['cancel', () => useCancelNfseTest('c1'), { documentId: 'd', justificativa: 'j'.repeat(15) }],
+    ['emit (pagamento)', () => useEmitNfse(), { financial_transaction_id: 'f', competence: '2026-12-01' }],
+    ['recover', () => useRecoverNfse(), 'd'],
+    ['cancelAppNote', () => useCancelAppNfse(), { documentId: 'd', justificativa: 'j' }],
+    ['withdraw', () => useWithdrawNfse(), 'd'],
+    ['confirmPortalCancel', () => useConfirmPortalCancelNfse(), 'd'],
   ] as const)('%s: erro tratado pela tela, sem onError global', async (_n, hook, arg) => {
     const globalOnError = vi.fn();
     const qc = new QueryClient({ defaultOptions: { mutations: { onError: globalOnError } } });
