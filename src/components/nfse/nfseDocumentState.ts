@@ -7,7 +7,10 @@ type Doc = Pick<NfseDocument, 'status'> & Partial<Pick<
 
 const ACTIVE = ['processing', 'pending_check', 'queued', 'issued'];
 const IN_FLIGHT = ['processing', 'pending_check', 'queued'];
-const QUEUE_STALE_MS = 24 * 60 * 60 * 1000;
+/** Alerta "precisa de ação": fila há mais de 24 h (governo fora do ar por algumas horas é normal). */
+export const QUEUE_ALERT_MS = 24 * 60 * 60 * 1000;
+/** Alerta "precisa de ação": verificando há mais de 2 h (a recuperação automática resolve em minutos). */
+export const PENDING_CHECK_ALERT_MS = 2 * 60 * 60 * 1000;
 
 /** Quem criou a nota: o app (emissão), o cadastro "emitida fora do sistema" ou um upload manual. */
 export function nfseOrigin(d: Pick<NfseDocument, 'issuer_id' | 'issued_externally'>): 'app' | 'external' | 'manual' {
@@ -40,7 +43,7 @@ export function verifyAvailableAt(d: Doc, orphanAfterMs = 120_000): Date | null 
 /** Em fila há mais de 24 h: destaque "governo fora do ar". */
 export function isQueueStale(d: Doc, now: Date): boolean {
   if (d.status !== 'queued' || !d.queued_since) return false;
-  return now.getTime() - Date.parse(d.queued_since) > QUEUE_STALE_MS;
+  return now.getTime() - Date.parse(d.queued_since) > QUEUE_ALERT_MS;
 }
 
 /** Notas do app não são editadas nem excluídas pela tela de notas manuais. */
@@ -70,4 +73,69 @@ export function isCountedNote(d: Pick<Doc, 'status'>): boolean {
 export function coveredByToothWide(paymentDate: string | null | undefined, cutoff: string | null | undefined): boolean {
   if (!cutoff || !paymentDate) return true;
   return paymentDate < cutoff;
+}
+
+type ActionDoc = Pick<NfseDocument, 'id' | 'status' | 'issuer_id' | 'financial_transaction_id' | 'environment' | 'created_at'>
+  & Partial<Pick<NfseDocument, 'queued_since' | 'rejection_code' | 'rejection_message' | 'last_attempt_at' | 'next_attempt_at'>>;
+
+export type NfseActionReason = 'rejected' | 'queue_stale' | 'queue_error' | 'pending_check_stale';
+
+/**
+ * Por pagamento + ambiente: a última nota do APP rejeitada, quando nenhuma nota (de qualquer origem) está ativa
+ * no mesmo pagamento/ambiente. Reemitida, retirada depois ou marcada como externa → sai.
+ */
+export function latestRejectedByPayment<T extends ActionDoc>(docs: T[]): Map<string, T> {
+  const groups = new Map<string, T[]>();
+  for (const d of docs) {
+    if (!d.financial_transaction_id) continue;
+    const k = `${d.financial_transaction_id}|${d.environment}`;
+    const g = groups.get(k);
+    if (g) g.push(d); else groups.set(k, [d]);
+  }
+  const out = new Map<string, T>();
+  for (const g of groups.values()) {
+    if (g.some(isActive)) continue;
+    const latestApp = g
+      .filter((d) => !!d.issuer_id)
+      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
+    if (latestApp?.status !== 'rejected') continue;
+    const prev = out.get(latestApp.financial_transaction_id!);
+    // mesmo pagamento rejeitado em teste e em produção: mostra a mais recente
+    if (!prev || Date.parse(prev.created_at) < Date.parse(latestApp.created_at)) out.set(latestApp.financial_transaction_id!, latestApp);
+  }
+  return out;
+}
+
+/**
+ * Notas que precisam de alguém: (a) pagamento com a última nota do app rejeitada e sem nota ativa;
+ * (b) na fila há mais de QUEUE_ALERT_MS; (c) na fila com erro gravado (ex.: certificado recusado);
+ * (d) verificando há mais de PENDING_CHECK_ALERT_MS.
+ */
+export function notesNeedingAction<T extends ActionDoc>(docs: T[], now: Date): { doc: T; reasons: NfseActionReason[] }[] {
+  const out: { doc: T; reasons: NfseActionReason[] }[] = [];
+  const rejected = new Set<T>();
+  const groups = new Map<string, T[]>();
+  for (const d of docs) {
+    if (!d.financial_transaction_id) continue;
+    const k = `${d.financial_transaction_id}|${d.environment}`;
+    const g = groups.get(k);
+    if (g) g.push(d); else groups.set(k, [d]);
+  }
+  for (const g of groups.values()) {
+    const m = latestRejectedByPayment(g);
+    for (const d of m.values()) rejected.add(d);
+  }
+  for (const d of docs) {
+    const reasons: NfseActionReason[] = [];
+    if (rejected.has(d)) reasons.push('rejected');
+    if (d.status === 'queued') {
+      if (isQueueStale(d, now)) reasons.push('queue_stale');
+      if (d.rejection_code || d.rejection_message) reasons.push('queue_error');
+    }
+    if (d.status === 'pending_check' && now.getTime() - Date.parse(d.created_at) > PENDING_CHECK_ALERT_MS) {
+      reasons.push('pending_check_stale');
+    }
+    if (reasons.length > 0) out.push({ doc: d, reasons });
+  }
+  return out;
 }

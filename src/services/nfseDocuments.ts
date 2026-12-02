@@ -634,6 +634,37 @@ export const nfseDocumentsService = {
     }
   },
 
+  /**
+   * Notas do app que podem precisar de alguém (alerta "precisa de ação"), de TODOS os meses e dos dois ambientes
+   * (em teste é o único jeito de a secretaria ver uma nota rejeitada/presa). Traz também as outras notas dos
+   * pagamentos rejeitados, para notesNeedingAction saber se foram reemitidos/marcados depois.
+   */
+  async listNeedingActionCandidates(): Promise<NfseDocumentWithRelations[]> {
+    const { clinicId } = await getClinicContext();
+    const { data, error } = await (supabase as any)
+      .from('nfse_documents')
+      .select('*, patient:patients(name)')
+      .eq('clinic_id', clinicId)
+      .not('issuer_id', 'is', null)
+      .in('status', ['rejected', 'queued', 'pending_check']);
+    if (error) throw error;
+    const rows = (data || []) as any[];
+    const rejectedFt = [...new Set(rows.filter((r) => r.status === 'rejected' && r.financial_transaction_id)
+      .map((r) => r.financial_transaction_id as string))];
+    const others: any[] = [];
+    for (let i = 0; i < rejectedFt.length; i += 200) {
+      const { data: more, error: e2 } = await (supabase as any)
+        .from('nfse_documents')
+        .select('*, patient:patients(name)')
+        .eq('clinic_id', clinicId)
+        .in('financial_transaction_id', rejectedFt.slice(i, i + 200))
+        .not('status', 'in', '(rejected,queued,pending_check)');
+      if (e2) throw e2; // falha fechada: sem saber se foi reemitida, não mostra nada errado
+      others.push(...(more || []));
+    }
+    return [...rows, ...others].map((row) => ({ ...row, patient_name: row.patient?.name ?? null })) as NfseDocumentWithRelations[];
+  },
+
   // ---- Emissão pelo app. Todo 2xx é lido pelo CORPO (R8): 202 nunca vira "emitida"/"cancelada". ----
 
   async preview(financialTransactionId: string): Promise<NfsePreview> {

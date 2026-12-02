@@ -1,0 +1,168 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import type { NfsePreview } from '@/types/nfseDocument';
+import { NfseFunctionError } from '@/services/nfseIssuers';
+
+let preview: NfsePreview | undefined;
+let previewError: unknown = null;
+const emitFn = vi.fn();
+
+vi.mock('@/hooks/useNfseDocuments', () => ({
+  useNfsePreview: () => ({ data: preview, isLoading: false, error: previewError }),
+  useEmitNfse: () => ({ mutateAsync: (...a: unknown[]) => emitFn(...a), isPending: false }),
+}));
+
+import { IssueNfseDialog } from '@/components/nfse/IssueNfseDialog';
+
+const base = (over: Partial<NfsePreview> = {}): NfsePreview => ({
+  environment: 'test', blocks: [], amount: 350, competence_default: '2026-11-01',
+  description_default: 'Serviços odontológicos (teste)', taker: null,
+  candidate: { docType: 'cpf', doc: '', name: '' }, dest: null, source: null, problems: [], taker_required: true,
+  ...over,
+});
+
+const prod = (over: Partial<NfsePreview> = {}) => base({
+  environment: 'production', taker_required: false, description_default: 'Limpeza',
+  taker: { docType: 'cpf', doc: '11144477735', name: 'Joana Mãe' },
+  candidate: { docType: 'cpf', doc: '11144477735', name: 'Joana Mãe' }, source: 'payer',
+  ...over,
+});
+
+const renderIt = () => render(<IssueNfseDialog transactionId="ft1" open onClose={() => {}} />);
+const confirmBtn = () => screen.queryByRole('button', { name: /confirmar e emitir/i });
+const fillTaker = (doc = '52998224725', name = 'Ana da Equipe') => {
+  fireEvent.change(screen.getByLabelText(/cpf ou cnpj do tomador/i), { target: { value: doc } });
+  fireEvent.change(screen.getByLabelText(/nome do tomador/i), { target: { value: name } });
+};
+
+beforeEach(() => { preview = undefined; previewError = null; emitFn.mockReset(); });
+
+describe('IssueNfseDialog', () => {
+  it('teste: tomador vazio e aviso', () => {
+    preview = base();
+    renderIt();
+    expect(screen.getByText('Nota de teste — sem validade fiscal')).toBeInTheDocument();
+    expect(screen.getByText('Nota de teste: digite o CPF e o nome de alguém da equipe que concordou. Não use dados do paciente.')).toBeInTheDocument();
+    expect(screen.getByLabelText(/cpf ou cnpj do tomador/i)).toHaveValue('');
+    expect(screen.getByLabelText(/nome do tomador/i)).toHaveValue('');
+    expect(confirmBtn()).toBeDisabled();
+  });
+
+  it('teste: mesmo se o preview trouxesse candidato, não pré-preenche', () => {
+    preview = base({ candidate: { docType: 'cpf', doc: '11144477735', name: 'Paciente' } });
+    renderIt();
+    expect(screen.getByLabelText(/cpf ou cnpj do tomador/i)).toHaveValue('');
+  });
+
+  it('produção: tomador preenchido automaticamente', () => {
+    preview = prod();
+    renderIt();
+    expect(screen.queryByText(/Nota de teste/)).toBeNull();
+    expect(screen.getByLabelText(/cpf ou cnpj do tomador/i)).toHaveValue('11144477735');
+    expect(screen.getByLabelText(/nome do tomador/i)).toHaveValue('Joana Mãe');
+    fireEvent.change(screen.getByLabelText(/nome do tomador/i), { target: { value: 'Joana M. Silva' } });
+    expect(screen.getByLabelText(/nome do tomador/i)).toHaveValue('Joana M. Silva');
+    expect(confirmBtn()).toBeEnabled();
+  });
+
+  it('teste: descrição só leitura e não é enviada; tomador digitado vai no emit', async () => {
+    preview = base();
+    emitFn.mockResolvedValue({ outcome: 'issued', documentId: 'd1' });
+    renderIt();
+    expect(screen.getByText('Serviços odontológicos (teste)')).toBeInTheDocument();
+    expect(screen.queryByLabelText(/descrição/i)).toBeNull();
+    fillTaker();
+    fireEvent.click(confirmBtn()!);
+    await waitFor(() => expect(emitFn).toHaveBeenCalled());
+    expect(emitFn.mock.calls[0][0]).toEqual({
+      financial_transaction_id: 'ft1', competence: '2026-11-01',
+      taker: { docType: 'cpf', doc: '52998224725', name: 'Ana da Equipe' },
+    });
+  });
+
+  it('produção: descrição editável e enviada', async () => {
+    preview = prod();
+    emitFn.mockResolvedValue({ outcome: 'issued', documentId: 'd1' });
+    renderIt();
+    fireEvent.change(screen.getByLabelText(/descrição/i), { target: { value: 'Limpeza e profilaxia' } });
+    fireEvent.click(confirmBtn()!);
+    await waitFor(() => expect(emitFn).toHaveBeenCalled());
+    expect(emitFn.mock.calls[0][0].description).toBe('Limpeza e profilaxia');
+  });
+
+  it('preview com external_note: sem botão de confirmar e com o texto da marcação externa', () => {
+    preview = base({ blocks: ['external_note'] });
+    renderIt();
+    expect(confirmBtn()).toBeNull();
+    expect(screen.getByText('Já marcada como emitida fora do sistema')).toBeInTheDocument();
+  });
+
+  it.each([
+    ['before_cutoff', /anterior à data de corte/],
+    ['cutoff_not_set', /Defina a data de corte/],
+    ['invalid_amount', /valor deste pagamento é inválido/],
+    ['payment_date_missing', /sem data/],
+    ['not_income', /não é uma receita/],
+    ['active_note', /já tem uma nota ativa/],
+  ])('bloqueio %s: motivo em PT e sem confirmar', (code, text) => {
+    preview = base({ blocks: [code] });
+    renderIt();
+    expect(screen.getByText(text)).toBeInTheDocument();
+    expect(confirmBtn()).toBeNull();
+  });
+
+  it('destinatário só aparece se veio no preview', () => {
+    preview = base();
+    const { unmount } = renderIt();
+    expect(screen.queryByText(/Destinatário/)).toBeNull();
+    unmount();
+    preview = prod({ dest: { cpf: '52998224725', name: 'Pedro Filho' } });
+    renderIt();
+    expect(screen.getByText(/Destinatário/)).toBeInTheDocument();
+    expect(screen.getByText(/Pedro Filho/)).toBeInTheDocument();
+  });
+
+  it('produção com destinatário: aviso dest_unsupported_in_production e confirmar desabilitado', () => {
+    preview = prod({ dest: { cpf: '52998224725', name: 'Pedro Filho' } });
+    renderIt();
+    expect(screen.getByText(/Em produção ainda não dá para enviar o destinatário/)).toBeInTheDocument();
+    expect(confirmBtn()).toBeDisabled();
+  });
+
+  it.each([
+    ['queued', 'O sistema do governo está fora do ar — a nota foi para a fila e será enviada sozinha'],
+    ['pending_check', 'Aguardando resposta do governo'],
+    ['issued', 'Nota emitida'],
+  ] as const)('resultado %s', async (outcome, text) => {
+    preview = prod();
+    emitFn.mockResolvedValue({ outcome, documentId: 'd1' });
+    renderIt();
+    fireEvent.click(confirmBtn()!);
+    expect(await screen.findByText(text)).toBeInTheDocument();
+    if (outcome !== 'issued') expect(screen.queryByText('Nota emitida')).toBeNull();
+  });
+
+  it('resultado rejected: mostra a mensagem do governo', async () => {
+    preview = prod();
+    emitFn.mockResolvedValue({ outcome: 'rejected', documentId: 'd1', codes: [{ code: 'E0001', message: 'CPF do tomador inválido' }] });
+    renderIt();
+    fireEvent.click(confirmBtn()!);
+    expect(await screen.findByText(/Nota rejeitada pelo governo/)).toBeInTheDocument();
+    expect(screen.getByText(/CPF do tomador inválido/)).toBeInTheDocument();
+    expect(screen.queryByText('Nota emitida')).toBeNull();
+  });
+
+  it('erro do servidor: mensagem em PT do código', async () => {
+    preview = prod();
+    emitFn.mockRejectedValue(new NfseFunctionError({ code: 'future_competence' }, 400));
+    renderIt();
+    fireEvent.click(confirmBtn()!);
+    expect(await screen.findByText('A competência não pode ser uma data futura.')).toBeInTheDocument();
+  });
+
+  it('erro no preview: mensagem em PT', () => {
+    previewError = new NfseFunctionError({ code: 'forbidden' }, 403);
+    renderIt();
+    expect(screen.getByText('Você não tem permissão para esta ação.')).toBeInTheDocument();
+  });
+});

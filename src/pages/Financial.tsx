@@ -7,7 +7,7 @@ import { Transaction } from '@/components/financial';
 import { IncomeTab } from '@/components/financial/tabs/IncomeTab';
 import { ExpensesTab } from '@/components/financial/tabs/ExpensesTab';
 import { ClosureTab } from '@/components/financial/tabs/ClosureTab';
-import { NfseTab } from '@/components/financial/tabs/NfseTab';
+import { NfseTab, NfseNeedingActionCount } from '@/components/financial/tabs/NfseTab';
 import { AccountantChecklistTab } from '@/components/financial/tabs/AccountantChecklistTab';
 import { TaxDeadlinesCalendar } from '@/components/tax-deadlines/TaxDeadlinesCalendar';
 import { TaxDeadlinesAlertBanner } from '@/components/tax-deadlines/TaxDeadlinesAlertBanner';
@@ -295,6 +295,7 @@ export default function Financial() {
           <TabsTrigger value="nfse" className="gap-2 data-[state=active]:bg-emerald-50 data-[state=active]:text-emerald-700 data-[state=active]:border-emerald-200">
             <FileText className="w-4 h-4" />
             <span>Notas Fiscais</span>
+            <NfseNeedingActionCount />
           </TabsTrigger>
           <TabsTrigger value="accountant" className="gap-2 data-[state=active]:bg-violet-50 data-[state=active]:text-violet-700 data-[state=active]:border-violet-200">
             <ClipboardCheck className="w-4 h-4" />

@@ -1,5 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { nfseDocumentsService } from '@/services/nfseDocuments';
+import { useClinicFeature } from '@/hooks/useClinicFeature';
+import { latestRejectedByPayment, notesNeedingAction } from '@/components/nfse/nfseDocumentState';
 import type {
   NfseUploadInput, NfseStatus, MarkExternalNfseInput, MarkExternalToothInput, NfseEmitInput, NfseCancelAppInput,
 } from '@/types/nfseDocument';
@@ -183,4 +185,29 @@ export function useConfirmPortalCancelNfse() {
     onError: () => {},
     onSettled: () => invalidateNfse(qc),
   });
+}
+
+/** Candidatas ao alerta "precisa de ação" (filtrar com notesNeedingAction). Só com o recurso nfse. */
+export function useNfseNeedingActionCandidates() {
+  const { enabled } = useClinicFeature('nfse');
+  return useQuery({
+    queryKey: ['nfse', 'needing-action'],
+    queryFn: () => nfseDocumentsService.listNeedingActionCandidates(),
+    enabled,
+    staleTime: 60_000,
+    refetchInterval: 5 * 60_000,
+  });
+}
+
+/** Alerta "precisa de ação" (contagem no cabeçalho do Financeiro e lista na aba Notas Fiscais). */
+export function useNfseNeedingAction() {
+  const q = useNfseNeedingActionCandidates();
+  const docs = q.data ?? [];
+  const now = new Date();
+  return {
+    items: notesNeedingAction(docs, now),
+    /** pagamento → última nota do app rejeitada (ainda sem nota ativa), para mostrar o motivo na lista "sem NFS-e" */
+    rejectedByPayment: latestRejectedByPayment(docs),
+    isLoading: q.isLoading,
+  };
 }

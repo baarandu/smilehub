@@ -77,3 +77,13 @@ export function nfseSaveErrorMessage(e: unknown): string {
   if (m.includes('NFSE_CUTOFF_PAST')) return nfseErrorMessage({ code: 'cutoff_past' });
   return m || 'Erro ao salvar.';
 }
+
+/** Motivo da rejeição para a tela: texto gravado (já em PT), senão a mensagem do código, senão o código. */
+export function nfseRejectionText(d: { rejection_code?: string | null; rejection_message?: string | null }): string {
+  if (d.rejection_message) return d.rejection_message;
+  const code = d.rejection_code ?? '';
+  const alias: Record<string, string> = { CERT_REJECTED: 'certificate_rejected', INTERNAL_ERROR: 'internal_error' };
+  const key = alias[code] ?? code.toLowerCase();
+  if (MESSAGES[key]) return MESSAGES[key];
+  return code ? `Código ${code}` : 'Motivo não informado.';
+}
