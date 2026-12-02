@@ -144,14 +144,16 @@ describe('nfseDocumentsService — só notas de produção', () => {
 
   it('markIssuedExternally ignora notas de teste ao checar nota existente', async () => {
     await nfseDocumentsService.markIssuedExternally({
+      financial_transaction_id: 'tx-1',
       patient_id: 'p',
       budget_id: '11111111-2222-3333-4444-555555555555',
       tooth_index: 0,
       issue_date: '2026-11-10',
       service_value: 100,
       dentist_id: 'd',
-    } as any);
-    expect(nfseReads()).toHaveLength(2);
+    });
+    // por pagamento (marcação e nota anexada) + nota anexada antiga do dente
+    expect(nfseReads()).toHaveLength(3);
     expectAllReadsFiltered();
   });
 
@@ -172,9 +174,10 @@ describe('nfseDocumentsService — só notas de produção', () => {
 
   it('markIssuedExternally checa existência com issued/substituted em produção', async () => {
     await nfseDocumentsService.markIssuedExternally({
+      financial_transaction_id: 'tx-1',
       patient_id: 'p', budget_id: '11111111-2222-3333-4444-555555555555', tooth_index: 0,
       issue_date: '2026-11-10', service_value: 100, dentist_id: 'd',
-    } as any);
+    });
     for (const q of nfseReads()) {
       expect(inStatuses(q)).toEqual(['issued', 'substituted']);
       expect(filtersProduction(q)).toBe(true);

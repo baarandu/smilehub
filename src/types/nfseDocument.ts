@@ -70,13 +70,15 @@ export interface NfseUploadInput {
 }
 
 export interface MarkExternalNfseInput {
+  /** Obrigatório: a marcação é de UM pagamento (parcela ou depósito de crédito). */
+  financial_transaction_id: string;
   patient_id: string;
-  budget_id: string;
-  tooth_index: number;
+  budget_id?: string | null;
+  tooth_index?: number | null;
   service_value: number;
   issue_date: string;
   service_description?: string;
-  dentist_id?: string | null;  // budget.created_by — dentista responsável pelo tratamento
+  dentist_id?: string | null;  // vazio → dentista do pagamento, depois o responsável do orçamento
 }
 
 export interface PaymentWithoutNfse {

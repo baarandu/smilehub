@@ -12,6 +12,15 @@ export function useNfseByPatient(patientId: string | undefined) {
   });
 }
 
+/** Receitas do paciente com checkbox "nota emitida" (uma linha por pagamento). */
+export function usePatientMarkablePayments(patientId: string | undefined) {
+  return useQuery({
+    queryKey: ['nfse', 'markable-payments', patientId],
+    queryFn: () => nfseDocumentsService.listMarkablePayments(patientId!),
+    enabled: !!patientId,
+  });
+}
+
 export function useNfseByMonth(year: number, month: number) {
   return useQuery({
     queryKey: ['nfse', 'month', year, month],
@@ -90,8 +99,11 @@ export function useMarkExternalNfse() {
 export function useUnmarkExternalNfse() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (params: { budgetId: string; toothIndex: number }) =>
-      nfseDocumentsService.unmarkIssuedExternally(params.budgetId, params.toothIndex),
+    // Por pagamento; marcação antiga (só orçamento+dente) pelo caminho de antes.
+    mutationFn: (params: { financialTransactionId: string } | { budgetId: string; toothIndex: number }) =>
+      'financialTransactionId' in params
+        ? nfseDocumentsService.unmarkIssuedExternally(params.financialTransactionId)
+        : nfseDocumentsService.unmarkLegacyIssuedExternally(params.budgetId, params.toothIndex),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['nfse'] });
       qc.invalidateQueries({ queryKey: ['nfse-report-by-dentist'] });
