@@ -41,6 +41,7 @@ async function seed(status = "verified", extra: Record<string, unknown> = {}) {
     tax_regime: "simples",
     special_regime: "0",
     service_code: "041201",
+    kind: "account",
   };
   db.tables.nfse_issuers = [
     { id: ISSUER, clinic_id: CLINIC, status, ...base, ...extra },
@@ -86,7 +87,7 @@ function req(opts: { token?: string; body?: unknown; raw?: string; method?: stri
 type Seen = { calls: number; env?: string; gz?: string; certPem?: string };
 async function run(db: FakeSupabase, r: Request, result: ApiResult<{ chaveAcesso?: string; nfseXmlGZipB64?: string }>) {
   const seen: Seen = { calls: 0 };
-  const makeClient = (o: { env: "test"; certPem: string; keyPem: string }) => {
+  const makeClient = (o: { env: "test" | "production"; certPem: string; keyPem: string }) => {
     seen.env = o.env;
     seen.certPem = o.certPem;
     return {
@@ -253,14 +254,17 @@ Deno.test("auth: rejected CERT_REJECTED e 400 certificate_rejected", async () =>
   assertEquals(onlyDoc(db).rejection_code, "CERT_REJECTED");
 });
 
-Deno.test("unavailable (503/429): pending_check, nunca rejected, uma única reserva; 503 com retryAfterSeconds", async () => {
+Deno.test("unavailable (503/429) na nota de teste: queued (fase 2), nunca rejected, uma única reserva", async () => {
   for (const status of [503, 429]) {
     const db = await seed();
     const r = await run(db, req({ token: "tok-admin" }), fail("unavailable", status, { retryAfterSeconds: 30 }));
-    assertEquals(r.status, 503);
+    assertEquals(r.status, 202);
     const doc = onlyDoc(db);
-    assertEquals(r.body, { code: "government_unavailable", document_id: doc.id, status: "pending_check", retryAfterSeconds: 30 });
-    assertEquals(doc.status, "pending_check");
+    const next = new Date(NOW.getTime() + 5 * 60_000).toISOString(); // 5 min > Retry-After de 30 s
+    assertEquals(r.body, { document_id: doc.id, status: "queued", next_attempt_at: next });
+    assertEquals(doc.status, "queued");
+    assertEquals(doc.next_attempt_at, next);
+    assertEquals(doc.queued_since, NOW.toISOString());
     assertFalse(db.updates.some((u) => u.table === "nfse_documents" && u.patch.status === "rejected"));
     assertEquals(doc.rejection_code ?? null, null);
     assertEquals(doc.rejection_message ?? null, null);
@@ -270,10 +274,10 @@ Deno.test("unavailable (503/429): pending_check, nunca rejected, uma única rese
   }
 });
 
-Deno.test("unavailable sem Retry-After: campo omitido", async () => {
+Deno.test("unavailable com Retry-After maior que o ritmo: prevalece o Retry-After", async () => {
   const db = await seed();
-  const r = await run(db, req({ token: "tok-admin" }), fail("unavailable", 503));
-  assertEquals(r.body, { code: "government_unavailable", document_id: onlyDoc(db).id, status: "pending_check" });
+  const r = await run(db, req({ token: "tok-admin" }), fail("unavailable", 503, { retryAfterSeconds: 900 }));
+  assertEquals(r.body.next_attempt_at, new Date(NOW.getTime() + 900_000).toISOString());
 });
 
 Deno.test("environment production: 400 production_disabled sem tocar no banco nem no cliente", async () => {
@@ -447,4 +451,455 @@ Deno.test("certificado vencido: 400 expired ANTES de reservar número; governo n
   assertEquals(r.seen.calls, 0);
   const ok2 = await seed("verified", { cert_valid_until: new Date(NOW.getTime() + 86_400_000).toISOString() });
   assertEquals((await run(ok2, req({ token: "tok-admin" }), await ok())).status, 200);
+});
+
+// ======================================================================
+// Fase 2: emissão por pagamento (prévia + emissão)
+// ======================================================================
+const ASSISTANT = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const DENTIST = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const VIEWER = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+const FT = "55555555-5555-4555-8555-555555555555";
+const FT_OTHER = "66666666-6666-4666-8666-666666666666";
+const PATIENT = "77777777-7777-4777-8777-777777777777";
+const BUDGET = "88888888-8888-4888-8888-888888888888";
+const PAYER_CPF = "52998224725";
+const PATIENT_CPF = "11144477735";
+const TYPED_CPF = "12345678909";
+
+async function seedPay(opts: { issuer?: Record<string, unknown>; ft?: Record<string, unknown>; status?: string } = {}) {
+  const db = await seed(opts.status ?? "verified", { app_emission_start_date: "2026-01-01", ...opts.issuer });
+  db.users.set("tok-assist", { id: ASSISTANT });
+  db.users.set("tok-dent", { id: DENTIST });
+  db.users.set("tok-view", { id: VIEWER });
+  db.tables.clinic_users.push(
+    { user_id: ASSISTANT, clinic_id: CLINIC, role: "assistant", roles: ["assistant"] },
+    { user_id: DENTIST, clinic_id: CLINIC, role: "dentist", roles: ["dentist"] },
+    { user_id: VIEWER, clinic_id: CLINIC, role: "viewer", roles: ["viewer"] },
+  );
+  db.tables.patients = [{ id: PATIENT, clinic_id: CLINIC, name: "Pedro Filho", cpf: PATIENT_CPF }];
+  db.tables.financial_transactions = [
+    {
+      id: FT, clinic_id: CLINIC, type: "income", category: "Tratamento", date: "2026-11-15", amount: 250,
+      description: "Restauração - Dente 11", patient_id: PATIENT, related_entity_id: BUDGET, tooth_index: 3,
+      payer_is_patient: false, payer_type: "PF", payer_name: "Joana Mãe", payer_cpf_decrypted: PAYER_CPF,
+      ...opts.ft,
+    },
+    {
+      id: FT_OTHER, clinic_id: OTHER_CLINIC, type: "income", category: "Tratamento", date: "2026-11-15", amount: 90,
+      description: "x", patient_id: null, payer_is_patient: true,
+    },
+  ];
+  return db;
+}
+
+/** Simula a produção liberada: chave ligada + emissor em production (com alíquota aproximada). */
+async function seedProd(opts: { issuer?: Record<string, unknown>; ft?: Record<string, unknown> } = {}) {
+  const db = await seedPay({ status: "production", issuer: { approx_tax_rate: 6, ...opts.issuer }, ft: opts.ft });
+  db.productionEnabled = true;
+  return db;
+}
+
+const EMIT = {
+  mode: "emit",
+  financial_transaction_id: FT,
+  description: "Restauração dente 11",
+  competence: "2026-11-01",
+  taker: { docType: "cpf", doc: "123.456.789-09", name: "Fulano da Equipe" },
+};
+const PREVIEW = { mode: "preview", financial_transaction_id: FT };
+
+type Fake = {
+  posts: string[];
+  heads: number;
+  env?: string;
+  post: () => Promise<ApiResult<{ chaveAcesso?: string; nfseXmlGZipB64?: string }>>;
+};
+function fakeClient(post: Fake["post"]): Fake {
+  return { posts: [], heads: 0, post };
+}
+async function call(db: FakeSupabase, body: unknown, token: string, f: Fake) {
+  const makeClient = (o: { env: "test" | "production"; certPem: string; keyPem: string }) => {
+    f.env = o.env;
+    return {
+      postDps: async (gz: string) => {
+        f.posts.push(gz);
+        return await f.post();
+      },
+      headDps: () => {
+        f.heads++;
+        return Promise.resolve({ ok: true, status: 404, data: { exists: false } });
+      },
+    } as unknown as NfseClient;
+  };
+  const { result: res, out } = await capture(() =>
+    handler(req({ token, body }), { supabase: db, keyB64: KEY, makeClient, now: () => NOW })
+  );
+  const text = await res.text();
+  await new Promise((r) => setTimeout(r, 0));
+  return { status: res.status, body: JSON.parse(text), text, out };
+}
+const reserves = (db: FakeSupabase) => db.rpcCalls.filter((c) => c.fn === "nfse_reserve_dps");
+const sentXml = async (f: Fake, i = 0) => await unpackXml(f.posts[i]);
+
+Deno.test("preview não reserva nem envia; em teste não devolve CPF/nome do pagador nem do paciente", async () => {
+  const db = await seedPay();
+  const f = fakeClient(ok);
+  const r = await call(db, { ...PREVIEW, environment: "production", amount: 1 }, "tok-admin", f);
+  assertEquals(r.status, 200);
+  assertEquals(r.body.environment, "test");
+  assertEquals(r.body.taker, null);
+  assertEquals(r.body.dest, null);
+  assertEquals(r.body.candidate, { docType: "cpf", doc: "", name: "" });
+  assertEquals(r.body.taker_required, true);
+  assertEquals(r.body.blocks, []);
+  assertEquals(r.body.amount, 250);
+  assertEquals(r.body.competence_default, "2026-11-01");
+  assertEquals(r.body.existing, undefined);
+  for (const secret of [PAYER_CPF, PATIENT_CPF, "Joana", "Pedro"]) assertFalse(r.text.includes(secret), secret);
+  assertEquals(reserves(db).length, 0);
+  assertEquals(f.posts.length, 0);
+  assertEquals(db.tables.nfse_documents.length, 0);
+  assertEquals(db.updates.length, 0);
+});
+
+Deno.test("preview em produção: tomador = pagador (candidato p/ edição), fonte e bloqueios", async () => {
+  const db = await seedProd();
+  const r = await call(db, PREVIEW, "tok-assist", fakeClient(ok));
+  assertEquals(r.status, 200);
+  assertEquals(r.body.environment, "production");
+  assertEquals(r.body.source, "payer");
+  assertEquals(r.body.taker, { docType: "cpf", doc: PAYER_CPF, name: "Joana Mãe" });
+  assertEquals(r.body.candidate, { docType: "cpf", doc: PAYER_CPF, name: "Joana Mãe" });
+  assertEquals(r.body.problems, []);
+  assertEquals(r.body.taker_required, false);
+  assertEquals(reserves(db).length, 0);
+});
+
+Deno.test("preview com nota ativa: existing com document_id e status; bloqueio active_note", async () => {
+  const db = await seedPay();
+  const f = fakeClient(() => Promise.resolve(fail("unavailable", 503)));
+  const e = await call(db, EMIT, "tok-admin", f);
+  assertEquals(e.status, 202);
+  const r = await call(db, PREVIEW, "tok-admin", f);
+  assertEquals(r.body.blocks, ["active_note"]);
+  assertEquals(r.body.existing, { document_id: e.body.document_id, status: "queued" });
+});
+
+Deno.test("marcação externa por orçamento+dente → 400 external_note, nenhuma linha nova", async () => {
+  const db = await seedPay();
+  db.tables.nfse_documents.push({
+    id: crypto.randomUUID(), clinic_id: CLINIC, budget_id: BUDGET, tooth_index: 3, status: "issued",
+    environment: "production", issued_externally: true, invoice_number: "EXT-1",
+  });
+  const f = fakeClient(ok);
+  const p = await call(db, PREVIEW, "tok-admin", f);
+  assertEquals(p.body.blocks, ["external_note"]);
+  const r = await call(db, EMIT, "tok-admin", f);
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "external_note" });
+  assertEquals(db.tables.nfse_documents.length, 1);
+  assertEquals(reserves(db).length, 0);
+  assertEquals(f.posts.length, 0);
+});
+
+Deno.test("pagamento antes do corte → 400 before_cutoff; sem data de corte → 400 cutoff_not_set", async () => {
+  for (const [cut, code] of [["2026-12-01", "before_cutoff"], [null, "cutoff_not_set"]] as const) {
+    const db = await seedPay({ issuer: { app_emission_start_date: cut } });
+    const f = fakeClient(ok);
+    const r = await call(db, EMIT, "tok-admin", f);
+    assertEquals(r.status, 400);
+    assertEquals(r.body, { code });
+    assertEquals(reserves(db).length, 0);
+    assertEquals(db.tables.nfse_documents.length, 0);
+  }
+});
+
+Deno.test("crédito do paciente e despesa → 400 com o código do banco, nada reservado", async () => {
+  for (const [ft, code] of [[{ category: "Crédito do Paciente" }, "patient_credit"], [{ type: "expense" }, "not_income"]] as const) {
+    const db = await seedPay({ ft });
+    const r = await call(db, EMIT, "tok-admin", fakeClient(ok));
+    assertEquals(r.status, 400);
+    assertEquals(r.body, { code });
+    assertEquals(reserves(db).length, 0);
+  }
+});
+
+Deno.test("tomador sem documento → 400 taker_document_missing antes de reservar (teste e produção)", async () => {
+  const db = await seedPay();
+  const r = await call(db, { ...EMIT, taker: { docType: "cpf", doc: "", name: "Fulano" } }, "tok-admin", fakeClient(ok));
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "taker_document_missing" });
+  assertEquals(reserves(db).length, 0);
+  const prod = await seedProd({ ft: { payer_cpf_decrypted: null } });
+  const { taker: _t, ...noTaker } = EMIT;
+  const p = await call(prod, noTaker, "tok-admin", fakeClient(ok));
+  assertEquals(p.status, 400);
+  assertEquals(p.body, { code: "taker_document_missing" });
+  assertEquals(reserves(prod).length, 0);
+});
+
+Deno.test("teste sem taker → 400 taker_override_required_in_test", async () => {
+  const db = await seedPay();
+  const { taker: _t, ...noTaker } = EMIT;
+  const r = await call(db, noTaker, "tok-admin", fakeClient(ok));
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "taker_override_required_in_test" });
+  assertEquals(reserves(db).length, 0);
+  assertEquals(db.tables.nfse_documents.length, 0);
+});
+
+Deno.test("teste com taker digitado → usa o digitado (nunca o pagador nem o paciente)", async () => {
+  const db = await seedPay();
+  const f = fakeClient(ok);
+  const r = await call(db, EMIT, "tok-admin", f);
+  assertEquals(r.status, 200);
+  const xml = await sentXml(f);
+  assertStringIncludes(xml, `<toma><CPF>${TYPED_CPF}</CPF><xNome>Fulano da Equipe</xNome></toma>`);
+  assertFalse(xml.includes(PAYER_CPF));
+  assertFalse(xml.includes(PATIENT_CPF));
+  assertStringIncludes(xml, "<tpAmb>2</tpAmb>");
+  const doc = onlyDoc(db);
+  assertEquals(doc.taker_document, TYPED_CPF);
+  assertEquals(doc.taker_document_type, "cpf");
+  assertEquals(doc.taker_name, "Fulano da Equipe");
+});
+
+Deno.test("produção (chave ligada simulada) sem taker → usa pagador automaticamente", async () => {
+  const db = await seedProd();
+  const f = fakeClient(ok);
+  const { taker: _t, ...noTaker } = EMIT;
+  const r = await call(db, noTaker, "tok-admin", f);
+  assertEquals(r.status, 200);
+  assertEquals(f.env, "production");
+  assertEquals(reserves(db)[0].args.p_environment, "production");
+  const xml = await sentXml(f);
+  assertStringIncludes(xml, "<tpAmb>1</tpAmb>");
+  assertStringIncludes(xml, `<toma><CPF>${PAYER_CPF}</CPF><xNome>Joana Mãe</xNome></toma>`);
+  assertEquals(onlyDoc(db).environment, "production");
+  assertEquals(onlyDoc(db).taker_document, PAYER_CPF);
+});
+
+Deno.test("produção com override → usa o override", async () => {
+  const db = await seedProd();
+  const f = fakeClient(ok);
+  const r = await call(db, { ...EMIT, taker: { docType: "cnpj", doc: "11.222.333/0001-81", name: "Empresa X" } }, "tok-admin", f);
+  assertEquals(r.status, 200);
+  const xml = await sentXml(f);
+  assertStringIncludes(xml, "<toma><CNPJ>11222333000181</CNPJ><xNome>Empresa X</xNome></toma>");
+  assertFalse(xml.includes(PAYER_CPF));
+  assertEquals(onlyDoc(db).taker_document_type, "cnpj");
+});
+
+Deno.test("dois emits simultâneos no mesmo pagamento → um postDps, mesmo document_id", async () => {
+  const db = await seedPay();
+  const f = fakeClient(ok);
+  const [a, b] = await Promise.all([call(db, EMIT, "tok-admin", f), call(db, EMIT, "tok-assist", f)]);
+  assertEquals(f.posts.length, 1);
+  assertEquals(a.body.document_id, b.body.document_id);
+  assertEquals(db.tables.nfse_documents.length, 1);
+  const existing = [a, b].find((x) => x.body.existing === true)!;
+  assertEquals(existing.status, 200);
+});
+
+Deno.test("emit com nota ativa → 200 existing:true sem reenviar", async () => {
+  const db = await seedPay();
+  const f = fakeClient(ok);
+  const first = await call(db, EMIT, "tok-admin", f);
+  const again = await call(db, EMIT, "tok-admin", f);
+  assertEquals(again.status, 200);
+  assertEquals(again.body, { document_id: first.body.document_id, status: "issued", existing: true });
+  assertEquals(f.posts.length, 1);
+});
+
+Deno.test("503 → queued com next_attempt_at = now+5min e queued_since (202)", async () => {
+  const db = await seedPay();
+  const r = await call(db, EMIT, "tok-admin", fakeClient(() => Promise.resolve(fail("unavailable", 503))));
+  assertEquals(r.status, 202);
+  const doc = onlyDoc(db);
+  const next = new Date(NOW.getTime() + 5 * 60_000).toISOString();
+  assertEquals(r.body, { document_id: doc.id, status: "queued", next_attempt_at: next });
+  assertEquals(doc.status, "queued");
+  assertEquals(doc.next_attempt_at, next);
+  assertEquals(doc.queued_since, NOW.toISOString());
+  assertEquals(doc.attempt_count, 1);
+  assertEquals(doc.rejection_code ?? null, null);
+});
+
+Deno.test("timeout → pending_check, sequência não avança; 502 → pending_check", async () => {
+  for (const res of [fail("timeout", 0), fail("uncertain", 502)]) {
+    const db = await seedPay();
+    const r = await call(db, EMIT, "tok-admin", fakeClient(() => Promise.resolve(res)));
+    assertEquals(r.status, 202);
+    const doc = onlyDoc(db);
+    assertEquals(r.body, { document_id: doc.id, status: "pending_check" });
+    assertEquals(doc.status, "pending_check");
+    assertEquals(doc.dps_number, 1);
+    assertEquals(reserves(db).length, 1);
+  }
+});
+
+Deno.test("rejeição → 200 rejected com códigos; auth → 400 certificate_rejected; client_config → 500", async () => {
+  const db = await seedPay();
+  const r = await call(db, EMIT, "tok-admin", fakeClient(() =>
+    Promise.resolve(fail("rejected", 400, { codes: [{ code: "E0129", message: "x" }] }))));
+  assertEquals(r.status, 200);
+  assertEquals(r.body.status, "rejected");
+  assertEquals(r.body.codes[0].code, "E0129");
+  const db2 = await seedPay();
+  const a = await call(db2, EMIT, "tok-admin", fakeClient(() => Promise.resolve(fail("auth", 403))));
+  assertEquals(a.status, 400);
+  assertEquals(a.body.code, "certificate_rejected");
+  const db3 = await seedPay();
+  const c = await call(db3, EMIT, "tok-admin", fakeClient(() =>
+    Promise.resolve({ ok: false, status: 0, kind: "client_config", codes: [] } as ApiResult<never>)));
+  assertEquals(c.status, 500);
+  assertEquals(c.body.code, "client_config");
+});
+
+Deno.test("ambiente: mesmo com issuer.status='production', chave desligada → environment 'test' e <tpAmb>2", async () => {
+  const db = await seedPay({ status: "production" });
+  const f = fakeClient(ok);
+  const p = await call(db, PREVIEW, "tok-admin", f);
+  assertEquals(p.body.environment, "test");
+  const r = await call(db, EMIT, "tok-admin", f);
+  assertEquals(r.status, 200);
+  assertEquals(f.env, "test");
+  assertStringIncludes(await sentXml(f), "<tpAmb>2</tpAmb>");
+  assertEquals(onlyDoc(db).environment, "test");
+  assertEquals(reserves(db)[0].args.p_environment, "test");
+});
+
+Deno.test("body com environment:'production' é ignorado", async () => {
+  const db = await seedPay();
+  const f = fakeClient(ok);
+  const r = await call(db, { ...EMIT, environment: "production" }, "tok-admin", f);
+  assertEquals(r.status, 200);
+  assertEquals(reserves(db)[0].args.p_environment, "test");
+  assertStringIncludes(await sentXml(f), "<tpAmb>2</tpAmb>");
+});
+
+Deno.test("setting send_patient_as_dest=false com pagador ≠ paciente → XML enviado sem <dest> e indDest 0", async () => {
+  const db = await seedPay({ issuer: { send_patient_as_dest: false } });
+  const f = fakeClient(ok);
+  await call(db, EMIT, "tok-admin", f);
+  const xml = await sentXml(f);
+  assertStringIncludes(xml, "<indDest>0</indDest>");
+  assertFalse(xml.includes("<dest>"));
+  assertEquals(onlyDoc(db).dest_document ?? null, null);
+});
+
+Deno.test("teste com send_patient_as_dest=true e pagador≠paciente → XML sem <dest>", async () => {
+  const db = await seedPay({ issuer: { send_patient_as_dest: true } });
+  const f = fakeClient(ok);
+  const p = await call(db, PREVIEW, "tok-admin", f);
+  assertEquals(p.body.dest, null);
+  await call(db, EMIT, "tok-admin", f);
+  const xml = await sentXml(f);
+  assertStringIncludes(xml, "<indDest>0</indDest>");
+  assertFalse(xml.includes("<dest>"));
+  assertFalse(xml.includes(PATIENT_CPF));
+  assertEquals(onlyDoc(db).dest_document ?? null, null);
+});
+
+Deno.test("produção com send_patient_as_dest=true e pagador≠paciente → 400 antes de reservar (dest ainda não suportado)", async () => {
+  const db = await seedProd({ issuer: { send_patient_as_dest: true } });
+  const { taker: _t, ...noTaker } = EMIT;
+  const r = await call(db, noTaker, "tok-admin", fakeClient(ok));
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "dest_unsupported_in_production" });
+  assertEquals(reserves(db).length, 0);
+});
+
+Deno.test("valor vem do pagamento: body.amount é ignorado", async () => {
+  const db = await seedPay();
+  const f = fakeClient(ok);
+  const r = await call(db, { ...EMIT, amount: 1 }, "tok-admin", f);
+  assertEquals(r.status, 200);
+  const doc = onlyDoc(db);
+  assertEquals(doc.service_value, 250);
+  assertStringIncludes(await sentXml(f), "<vServ>250.00</vServ>");
+});
+
+Deno.test("nota do pagamento: competência, mês de referência, sem budget_id/tooth_index (R4), descrição sanitizada", async () => {
+  const db = await seedPay();
+  const f = fakeClient(ok);
+  await call(db, { ...EMIT, description: "Restauração\u0001 dente 11" }, "tok-admin", f);
+  const doc = onlyDoc(db);
+  assertEquals(doc.financial_transaction_id, FT);
+  assertEquals(doc.competence, "2026-11-01");
+  assertEquals(doc.reference_month, "2026-11-01");
+  assertEquals(doc.service_description, "Restauração dente 11");
+  assertEquals(doc.patient_id, PATIENT);
+  assertFalse("budget_id" in doc);
+  assertFalse("tooth_index" in doc);
+  assertEquals(reserves(db)[0].args.p_competence, "2026-11-01");
+  const xml = await sentXml(f);
+  assertStringIncludes(xml, "<dCompet>2026-11-01</dCompet>");
+  const x = await validateXsd(xml);
+  assert(x.ok, x.stderr);
+});
+
+Deno.test("competência futura → 400 future_competence; inválida → 400 invalid_input", async () => {
+  const db = await seedPay();
+  const r = await call(db, { ...EMIT, competence: "2026-12-05" }, "tok-admin", fakeClient(ok));
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "future_competence" });
+  const bad = await call(db, { ...EMIT, competence: "2026-13-01" }, "tok-admin", fakeClient(ok));
+  assertEquals(bad.body, { code: "invalid_input" });
+  const noDesc = await call(db, { ...EMIT, description: "  " }, "tok-admin", fakeClient(ok));
+  assertEquals(noDesc.body, { code: "invalid_input" });
+  assertEquals(reserves(db).length, 0);
+});
+
+Deno.test("secretária (assistant) emite; dentist-só e viewer → 403; outra clínica → 403", async () => {
+  const db = await seedPay();
+  const f = fakeClient(ok);
+  const a = await call(db, EMIT, "tok-assist", f);
+  assertEquals(a.status, 200);
+  const db2 = await seedPay();
+  const d = await call(db2, EMIT, "tok-dent", f);
+  const v = await call(db2, PREVIEW, "tok-view", f);
+  const o = await call(db2, { ...EMIT, financial_transaction_id: FT_OTHER }, "tok-admin", f);
+  const missing = await call(db2, { ...PREVIEW, financial_transaction_id: crypto.randomUUID() }, "tok-admin", f);
+  for (const x of [d, v, o, missing]) {
+    assertEquals(x.status, 403);
+    assertEquals(x.text, d.text);
+  }
+  assertEquals(reserves(db2).length, 0);
+  assertEquals(db2.tables.nfse_documents.length, 0);
+});
+
+Deno.test("clínica sem o recurso NFS-e → 403 na prévia e na emissão", async () => {
+  const db = await seedPay();
+  db.tables.clinic_features = [];
+  const f = fakeClient(ok);
+  assertEquals((await call(db, PREVIEW, "tok-admin", f)).status, 403);
+  assertEquals((await call(db, EMIT, "tok-admin", f)).status, 403);
+  assertEquals(reserves(db).length, 0);
+});
+
+Deno.test("modo desconhecido → 400 bad_request", async () => {
+  const db = await seedPay();
+  const r = await call(db, { ...EMIT, mode: "whatever" }, "tok-admin", fakeClient(ok));
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "bad_request" });
+});
+
+Deno.test("logs não contêm CPF do tomador/pagador/paciente nem o DPS compactado", async () => {
+  const outs: string[] = [];
+  for (const res of [await ok(), fail("unavailable", 503), fail("timeout", 0), fail("rejected", 400, { codes: [{ code: "E1", message: PAYER_CPF }] })]) {
+    const db = await seedPay();
+    const f = fakeClient(() => Promise.resolve(res));
+    outs.push((await call(db, EMIT, "tok-admin", f)).out);
+    const prod = await seedProd();
+    const { taker: _t, ...noTaker } = EMIT;
+    outs.push((await call(prod, noTaker, "tok-admin", fakeClient(() => Promise.resolve(res)))).out);
+    db.failOn = "nfse_documents:update";
+    outs.push((await call(db, { ...EMIT, financial_transaction_id: FT }, "tok-admin", fakeClient(() => Promise.resolve(res)))).out);
+  }
+  const all = outs.join("\n");
+  for (const s of [PAYER_CPF, PATIENT_CPF, TYPED_CPF, "H4sI", "dpsXmlGZipB64", "<DPS", "Joana"]) {
+    assertFalse(all.includes(s), s);
+  }
 });

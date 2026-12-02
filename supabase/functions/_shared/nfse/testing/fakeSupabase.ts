@@ -1,4 +1,4 @@
-// Supabase falso (tabelas em memória, rpc nfse_reserve_dps, storage) para testes das funções NFS-e.
+// Supabase falso (tabelas em memória, rpcs nfse_reserve_dps/nfse_payment_blocks/nfse_production_enabled, storage) para testes das funções NFS-e.
 // Só deve ser importado por testes.
 export type Row = Record<string, unknown>;
 type Res = { data: unknown; error: unknown; count?: number };
@@ -91,14 +91,62 @@ export class FakeSupabase {
     }),
   };
 
+  /** nfse_production_enabled() */
+  productionEnabled = false;
+
   from(table: string) {
-    return new FakeQuery(this, table);
+    // views "secure" do banco: no fake, as mesmas linhas (já com os campos decifrados semeados)
+    const alias: Record<string, string> = {
+      financial_transactions_secure: "financial_transactions",
+      patients_secure: "patients",
+    };
+    return new FakeQuery(this, alias[table] ?? table);
+  }
+
+  private activeDoc(ftId: unknown, env: unknown): Row | undefined {
+    return (this.tables.nfse_documents ?? []).find((d) =>
+      d.financial_transaction_id === ftId && d.environment === env &&
+      ["processing", "pending_check", "queued", "issued"].includes(String(d.status))
+    );
+  }
+
+  // Emula public.nfse_payment_blocks_for_issuer (mesma ordem de códigos).
+  blocksFor(ftId: unknown, env: unknown): string[] | null {
+    const ft = (this.tables.financial_transactions ?? []).find((f) => f.id === ftId);
+    if (!ft) return null;
+    const issuer = (this.tables.nfse_issuers ?? []).find((i) => i.clinic_id === ft.clinic_id);
+    if (ft.type !== "income") return ["not_income"];
+    const out: string[] = [];
+    if (ft.category === "Crédito do Paciente") out.push("patient_credit");
+    if (!ft.date) out.push("payment_date_missing");
+    const active = this.activeDoc(ftId, env);
+    if (active) out.push(active.issuer_id ? "active_note" : "external_note");
+    const external = (this.tables.nfse_documents ?? []).some((n) =>
+      n.clinic_id === ft.clinic_id && n.environment === "production" &&
+      ["issued", "substituted"].includes(String(n.status)) &&
+      (n.financial_transaction_id === ft.id ||
+        (n.budget_id != null && n.budget_id === ft.related_entity_id && n.tooth_index != null &&
+          n.tooth_index === ft.tooth_index))
+    );
+    if (external && !out.includes("external_note")) out.push("external_note");
+    const cutoff = issuer?.app_emission_start_date as string | null | undefined;
+    if (cutoff && ft.date && String(ft.date) < cutoff) out.push("before_cutoff");
+    if (!cutoff) out.push("cutoff_not_set");
+    return out;
   }
 
   // Emula nfse_reserve_dps: valida doc/cidade contra o emissor, incrementa a sequência e cria a nota.
-  rpc(fn: string, args: Row): Promise<Res> {
+  rpc(fn: string, args: Row = {}): Promise<Res> {
     this.rpcCalls.push({ fn, args: { ...args } });
-    if (fn !== "nfse_reserve_dps" || this.failOn === "rpc") {
+    if (this.failOn === "rpc" || this.failOn === `rpc:${fn}`) {
+      return Promise.resolve({ data: null, error: { message: "rpc boom" } });
+    }
+    if (fn === "nfse_production_enabled") return Promise.resolve({ data: this.productionEnabled, error: null });
+    if (fn === "nfse_payment_blocks") {
+      const b = this.blocksFor(args.p_financial_transaction_id, args.p_environment);
+      return Promise.resolve(b ? { data: b, error: null } : { data: null, error: { message: "não encontrado" } });
+    }
+    if (fn !== "nfse_reserve_dps") {
       return Promise.resolve({ data: null, error: { message: "rpc boom" } });
     }
     const issuer = (this.tables.nfse_issuers ?? []).find((i) => i.id === args.p_issuer_id);
@@ -107,6 +155,26 @@ export class FakeSupabase {
       issuer.city_ibge_code !== args.p_city_ibge
     ) {
       return Promise.resolve({ data: null, error: { message: "não conferem" } });
+    }
+    if (args.p_financial_transaction_id) {
+      const b = this.blocksFor(args.p_financial_transaction_id, args.p_environment) ?? ["not_found"];
+      const MSG: Record<string, string> = {
+        not_income: "nfse_reserve_dps: pagamento não é receita",
+        patient_credit: "NFSE_PATIENT_CREDIT: x",
+        payment_date_missing: "NFSE_PAYMENT_DATE_MISSING: x",
+        external_note: "NFSE_EXTERNAL_NOTE: x",
+        before_cutoff: "NFSE_BEFORE_CUTOFF: x",
+        cutoff_not_set: "NFSE_CUTOFF_NOT_SET: x",
+        not_found: "nfse_reserve_dps: pagamento não pertence à clínica do emissor",
+      };
+      if (b[0] === "active_note") {
+        const d = this.activeDoc(args.p_financial_transaction_id, args.p_environment)!;
+        return Promise.resolve({
+          data: [{ document_id: d.id, dps_id: d.dps_id, dps_number: d.dps_number, created: false }],
+          error: null,
+        });
+      }
+      if (b[0]) return Promise.resolve({ data: null, error: { message: MSG[b[0]] } });
     }
     const series = String(args.p_series).padStart(5, "0");
     const key = `${args.p_issuer_id}|${args.p_environment}|${series}`;
@@ -128,8 +196,10 @@ export class FakeSupabase {
       dps_id: dpsId,
       dps_number: n,
       issued_externally: false,
+      competence: args.p_competence ?? null,
+      attempt_count: 0,
     });
-    return Promise.resolve({ data: [{ document_id: id, dps_id: dpsId, dps_number: n }], error: null });
+    return Promise.resolve({ data: [{ document_id: id, dps_id: dpsId, dps_number: n, created: true }], error: null });
   }
 }
 

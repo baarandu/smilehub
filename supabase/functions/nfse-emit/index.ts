@@ -1,6 +1,8 @@
-// POST { issuer_id, environment: "test", taker: { cpf, name }, description, amount, competence }
-// → emite NFS-e de teste (produção restrita). Produção desabilitada na fase 1.
-// verify_jwt padrão (true). Lógica em handler.ts.
+// POST { mode: "preview", financial_transaction_id } → prévia da nota do pagamento (nada gravado/enviado)
+// POST { mode: "emit", financial_transaction_id, description, competence, taker? } → emite a nota do pagamento
+// POST { mode: "test_note" (ou sem mode), issuer_id, environment: "test", taker: { cpf, name }, description,
+//        amount, competence } → nota de teste avulsa (fase 1).
+// O ambiente é decidido no servidor. verify_jwt padrão (true). Lógica em handler.ts.
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
 import { getCorsHeaders, handleCorsOptions } from "../_shared/cors.ts";

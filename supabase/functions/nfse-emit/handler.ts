@@ -1,35 +1,70 @@
-// Emite NFS-e de TESTE (produção restrita): reserva a DPS, monta/assina/empacota e envia.
-// Lógica com dependências injetáveis; index.ts só liga serve + CORS.
-// Nunca devolve nem loga XML, PEM, corpo de resposta ou mensagem de exceção.
-import { createLogger } from "../_shared/logger.ts";
-import { displayMessage, friendlyMessage } from "../_shared/nfse/errors.ts";
+// Emissão de NFS-e:
+//   mode 'preview'   → prévia de um pagamento (nada gravado, nada enviado);
+//   mode 'emit'      → reserva a DPS do pagamento e envia (núcleo compartilhado emitCore);
+//   mode 'test_note' → nota de teste avulsa da fase 1 (admin, sem pagamento). Sem mode = test_note.
+// O ambiente é decidido no servidor (chave global + emissor em production); o do cliente é ignorado.
+// Nunca devolve nem loga XML, PEM, CPF/CNPJ, corpo de resposta ou mensagem de exceção.
+import { createLogger, type StructuredLogger } from "../_shared/logger.ts";
 import type { ApiResult, NfseClient } from "../_shared/nfse/client.ts";
 import { auditMeta, certExpired } from "../_shared/nfse/guards.ts";
-import { buildDpsXml, type DpsInput, DpsInputError } from "../_shared/nfse/dps.ts";
-import { signXml } from "../_shared/nfse/sign.ts";
-import { packXml, unpackXml } from "../_shared/nfse/pack.ts";
+import { friendlyMessage } from "../_shared/nfse/errors.ts";
 import { sanitizeXmlText } from "../_shared/nfse/sanitize.ts";
-import { IssuerAccessError, type IssuerRow, loadIssuerContext, NoCertificateError } from "../_shared/nfse/issuerContext.ts";
+import {
+  EMIT_ROLES,
+  IssuerAccessError,
+  type IssuerContext,
+  type IssuerRow,
+  loadIssuerContext,
+  loadIssuerContextForMember,
+  loadIssuerForMember,
+  NoCertificateError,
+} from "../_shared/nfse/issuerContext.ts";
+import {
+  loadPaymentForEmission,
+  type NfseEnvironment,
+  PaymentAccessError,
+  paymentClinicId,
+  resolveEnvironment,
+} from "../_shared/nfse/paymentContext.ts";
+import { applyTakerOverride, resolveTaker, type Taker } from "../_shared/nfse/taker.ts";
+import { type DocRow, type SendResult, sendReservedDps, todayInBrasilia } from "../_shared/nfse/emitCore.ts";
 
 export type Deps = {
   // deno-lint-ignore no-explicit-any
   supabase: any; // client service role
   keyB64: string;
-  makeClient: (o: { env: "test"; certPem: string; keyPem: string }) => NfseClient;
+  makeClient: (o: { env: NfseEnvironment; certPem: string; keyPem: string }) => NfseClient;
   now?: () => Date;
 };
 
 const FN = "nfse-emit";
-const BUCKET = "nfse-documents";
-const EMIT_ALLOWED = ["verified", "test_ok"];
+const TEST_NOTE_ALLOWED = ["verified", "test_ok"];
+const PAYMENT_ALLOWED = { test: ["verified", "test_ok", "production"], production: ["production"] };
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function json(status: number, body: Record<string, unknown>): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 const internal = () => json(500, { code: "internal_error" });
 const invalid = () => json(400, { code: "invalid_input" });
+const forbidden = () => json(403, { code: "forbidden" });
 
-type EmitBody = {
+function isRealDate(s: unknown): s is string {
+  if (typeof s !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(s + "T12:00:00Z");
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
+function parseDescription(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const d = sanitizeXmlText(v);
+  return d.length >= 1 && d.length <= 2000 ? d : null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// test_note (fase 1)
+// ---------------------------------------------------------------------------------------------
+type TestNoteBody = {
   issuerId: string;
   takerCpf: string;
   takerName: string;
@@ -38,23 +73,15 @@ type EmitBody = {
   competence: string;
 };
 
-function isRealDate(s: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
-  const d = new Date(s + "T12:00:00Z");
-  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
-}
-
-// null = corpo inválido
-function parseBody(b: Record<string, unknown>): EmitBody | null {
+function parseTestNote(b: Record<string, unknown>): TestNoteBody | null {
   const taker = (b.taker && typeof b.taker === "object" ? b.taker : {}) as Record<string, unknown>;
   if (typeof taker.cpf !== "string" || typeof taker.name !== "string") return null;
-  if (typeof b.description !== "string" || typeof b.competence !== "string") return null;
   const takerCpf = taker.cpf.replace(/\D/g, "");
   if (!/^\d{11}$/.test(takerCpf)) return null;
   const takerName = sanitizeXmlText(taker.name);
   if (takerName.length < 1 || takerName.length > 300) return null;
-  const description = sanitizeXmlText(b.description);
-  if (description.length < 1 || description.length > 2000) return null;
+  const description = parseDescription(b.description);
+  if (!description) return null;
   const amount = b.amount;
   if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0 || amount >= 1e12) return null;
   if (Math.round(amount * 100) / 100 !== amount) return null;
@@ -62,45 +89,366 @@ function parseBody(b: Record<string, unknown>): EmitBody | null {
   return { issuerId: b.issuer_id as string, takerCpf, takerName, description, amount, competence: b.competence };
 }
 
-function todayInBrasilia(d: Date): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Sao_Paulo",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(d);
+// ---------------------------------------------------------------------------------------------
+// emit (pagamento)
+// ---------------------------------------------------------------------------------------------
+type EmitBody = { ftId: string; description: string; competence: string; taker?: Taker };
+
+// null = corpo inválido. O documento/nome do tomador são validados depois (problems → 400 com código).
+function parseEmit(b: Record<string, unknown>): EmitBody | null {
+  const description = parseDescription(b.description);
+  if (!description || !isRealDate(b.competence)) return null;
+  const out: EmitBody = { ftId: b.financial_transaction_id as string, description, competence: b.competence };
+  if (b.taker !== undefined && b.taker !== null) {
+    if (typeof b.taker !== "object") return null;
+    const t = b.taker as Record<string, unknown>;
+    if ((t.docType !== "cpf" && t.docType !== "cnpj") || typeof t.doc !== "string" || typeof t.name !== "string") {
+      return null;
+    }
+    if (t.doc.length > 40 || t.name.length > 300) return null;
+    out.taker = { docType: t.docType, doc: t.doc, name: t.name };
+  }
+  return out;
 }
 
-function simplesOption(regime: string): "1" | "2" | "3" {
-  if (regime === "mei") return "2";
-  if (regime === "simples") return "3";
-  return "1";
+const RESERVE_CODES: [RegExp, string][] = [
+  [/^NFSE_EXTERNAL_NOTE/, "external_note"],
+  [/^NFSE_BEFORE_CUTOFF/, "before_cutoff"],
+  [/^NFSE_CUTOFF_NOT_SET/, "cutoff_not_set"],
+  [/^NFSE_PATIENT_CREDIT/, "patient_credit"],
+  [/^NFSE_PAYMENT_DATE_MISSING/, "payment_date_missing"],
+  [/^NFSE_PRODUCTION_LOCKED/, "production_locked"],
+  [/não é receita/, "not_income"],
+];
+
+function sendResponse(r: SendResult): Response {
+  switch (r.status) {
+    case "issued":
+      return json(200, { document_id: r.documentId, status: "issued", access_key: r.accessKey });
+    case "queued":
+      return json(202, { document_id: r.documentId, status: "queued", next_attempt_at: r.nextAttemptAt });
+    case "pending_check":
+      return json(202, { document_id: r.documentId, status: "pending_check" });
+    case "rejected":
+      if (r.codes?.[0]?.code === "INVALID_INPUT") return invalid();
+      return json(200, { document_id: r.documentId, status: "rejected", codes: r.codes ?? [] });
+    case "cert_rejected":
+      return json(400, { code: "certificate_rejected", document_id: r.documentId, message: friendlyMessage("E1200") });
+    case "client_config":
+      return json(500, { code: "client_config", document_id: r.documentId });
+  }
 }
 
-function dpsInputFor(issuer: IssuerRow, series: string, number: number, body: EmitBody, at: Date): DpsInput {
-  return {
-    environment: "test",
-    cityIbge: issuer.city_ibge_code!,
-    issuer: {
-      docType: issuer.document_type as "cnpj" | "cpf",
-      doc: issuer.document,
-      municipalRegistration: issuer.municipal_registration || undefined,
-      simplesOption: simplesOption(String(issuer.tax_regime)),
-      specialRegime: issuer.special_regime || "0",
-    },
-    series,
-    number,
-    issuedAt: at,
-    competence: body.competence,
-    taker: { docType: "cpf", doc: body.takerCpf, name: body.takerName },
-    service: { nationalCode: issuer.service_code, description: body.description },
-    amount: body.amount,
+type Ctx = { supabase: Deps["supabase"]; deps: Deps; log: StructuredLogger; clock: () => Date; userId: string };
+
+async function handlePreview(c: Ctx, ftId: string): Promise<Response> {
+  const { supabase } = c;
+  let issuer: IssuerRow;
+  let clinicId: string;
+  try {
+    clinicId = await paymentClinicId(supabase, ftId);
+    issuer = await loadIssuerForMember(supabase, clinicId, c.userId, EMIT_ROLES);
+  } catch (e) {
+    if (e instanceof IssuerAccessError || e instanceof PaymentAccessError) return forbidden();
+    throw e;
+  }
+  const environment = await resolveEnvironment(supabase, issuer);
+  let pe;
+  try {
+    pe = await loadPaymentForEmission(supabase, ftId, clinicId, environment);
+  } catch (e) {
+    if (e instanceof PaymentAccessError) return forbidden();
+    throw e;
+  }
+  const { payment, patient, blocks, existing } = pe;
+  const description_default = sanitizeXmlText(String(issuer.default_description || payment.description || ""));
+  const competence_default = payment.date ? String(payment.date).slice(0, 7) + "-01" : null;
+  const out: Record<string, unknown> = {
+    environment,
+    blocks,
+    amount: Number(payment.amount),
+    competence_default,
+    description_default,
   };
+  if (environment === "test") {
+    // R1: nada do pagador/paciente sai em teste; o tomador é digitado na tela.
+    Object.assign(out, {
+      taker: null,
+      candidate: { docType: "cpf", doc: "", name: "" },
+      dest: null,
+      source: null,
+      problems: [],
+      taker_required: true,
+    });
+  } else {
+    const resolved = resolveTaker({
+      payment: {
+        payer_is_patient: payment.payer_is_patient,
+        payer_type: payment.payer_type,
+        payer_name: payment.payer_name,
+        payer_cpf: payment.payer_cpf_decrypted,
+      },
+      patient,
+      sendPatientAsDest: issuer.send_patient_as_dest === true,
+    });
+    Object.assign(out, {
+      taker: resolved.taker,
+      candidate: resolved.candidate, // pré-preenchimento da edição: ANTES de qualquer override
+      dest: resolved.dest,
+      source: resolved.source,
+      problems: resolved.problems,
+      taker_required: false,
+    });
+  }
+  if (existing) out.existing = existing;
+  return json(200, out);
 }
 
-function nNFSe(xml: string): string | null {
-  const m = xml.match(/<(?:[A-Za-z0-9_]+:)?nNFSe>\s*(\d{1,15})\s*<\//);
-  return m ? m[1] : null;
+async function handleEmit(c: Ctx, body: EmitBody): Promise<Response> {
+  const { supabase, log, clock } = c;
+  let ctx: IssuerContext;
+  let clinicId: string;
+  try {
+    clinicId = await paymentClinicId(supabase, body.ftId);
+    // papel, recurso "nfse" e emissor da clínica checados ANTES de ler a credencial/reservar
+    ctx = await loadIssuerContextForMember(supabase, clinicId, c.userId, c.deps.keyB64, EMIT_ROLES);
+  } catch (e) {
+    if (e instanceof IssuerAccessError || e instanceof PaymentAccessError) return forbidden();
+    if (e instanceof NoCertificateError) return json(400, { code: "no_certificate" });
+    throw new Error("context_failed");
+  }
+  const { issuer } = ctx;
+  const environment = await resolveEnvironment(supabase, issuer);
+  if (!PAYMENT_ALLOWED[environment].includes(issuer.status)) return json(400, { code: "not_verified" });
+  if (!issuer.city_ibge_code) return json(400, { code: "city_missing" });
+  if (certExpired(issuer, clock())) return json(400, { code: "expired" });
+  // R1: em teste o tomador é SEMPRE digitado (nenhum dado de paciente na produção restrita).
+  if (environment === "test" && !body.taker) return json(400, { code: "taker_override_required_in_test" });
+
+  let pe;
+  try {
+    pe = await loadPaymentForEmission(supabase, body.ftId, clinicId, environment);
+  } catch (e) {
+    if (e instanceof PaymentAccessError) return forbidden();
+    throw e;
+  }
+  const { payment, patient, blocks, existing } = pe;
+  if (blocks[0] === "active_note") {
+    // idempotente: a nota do app já existe (se sumiu no meio, a reserva decide)
+    if (existing) return json(200, { document_id: existing.document_id, status: existing.status, existing: true });
+  } else if (blocks.length > 0) {
+    return json(400, { code: blocks[0] });
+  }
+
+  const amount = Number(payment.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || amount >= 1e12) return json(400, { code: "invalid_amount" });
+  const serviceValue = Math.round(amount * 100) / 100;
+
+  const resolved = resolveTaker({
+    payment: {
+      payer_is_patient: payment.payer_is_patient,
+      payer_type: payment.payer_type,
+      payer_name: payment.payer_name,
+      payer_cpf: payment.payer_cpf_decrypted,
+    },
+    patient,
+    // R2: em teste o grupo dest nunca sai com dados reais
+    sendPatientAsDest: environment === "production" && issuer.send_patient_as_dest === true,
+  });
+  const final = applyTakerOverride(resolved, body.taker);
+  if (final.problems.length > 0 || !final.taker) {
+    return json(400, { code: final.problems[0] ?? "taker_document_missing" });
+  }
+  // dest só existe no leiaute da produção restrita: em produção falharia DEPOIS de consumir o número.
+  if (environment === "production" && final.dest) return json(400, { code: "dest_unsupported_in_production" });
+  const taker = final.taker;
+  const dest = environment === "test" ? null : final.dest;
+
+  const at = clock();
+  const today = todayInBrasilia(at);
+  if (body.competence > today) return json(400, { code: "future_competence" });
+
+  const series = String(issuer.dps_series ?? "1");
+  const { data: reserved, error: reserveError } = await supabase.rpc("nfse_reserve_dps", {
+    p_issuer_id: issuer.id,
+    p_environment: environment,
+    p_financial_transaction_id: body.ftId,
+    p_city_ibge: issuer.city_ibge_code,
+    p_doc_type: issuer.document_type,
+    p_doc: issuer.document,
+    p_series: series,
+    p_competence: body.competence,
+  });
+  if (reserveError) {
+    const msg = String(reserveError.message ?? "");
+    const hit = RESERVE_CODES.find(([re]) => re.test(msg));
+    if (hit) return json(400, { code: hit[1] });
+    throw new Error("reserve_failed");
+  }
+  const row = Array.isArray(reserved) ? reserved[0] : reserved;
+  if (!row?.document_id) throw new Error("reserve_failed");
+  const documentId: string = row.document_id;
+  if (row.created === false) {
+    const { data: d } = await supabase.from("nfse_documents").select("status").eq("id", documentId).maybeSingle();
+    return json(200, { document_id: documentId, status: d?.status ?? "processing", existing: true });
+  }
+
+  const audit = (outcome: string, r?: ApiResult<unknown>) =>
+    log.audit(supabase, {
+      action: "NFSE_EMIT",
+      table_name: "nfse_documents",
+      record_id: documentId,
+      user_id: c.userId,
+      clinic_id: issuer.clinic_id,
+      details: {
+        issuer_id: issuer.id,
+        document_id: documentId,
+        environment,
+        outcome,
+        ...(r ? auditMeta(r) : {}),
+      },
+    });
+
+  // R4: sem budget_id/tooth_index (a regra externa ampla bloquearia as parcelas irmãs).
+  const patch = {
+    service_value: serviceValue,
+    service_description: body.description,
+    taker_name: taker.name,
+    taker_document: taker.doc,
+    taker_document_type: taker.docType,
+    dest_document: dest?.cpf ?? null,
+    dest_name: dest?.name ?? null,
+    competence: body.competence,
+    reference_month: body.competence.slice(0, 7) + "-01",
+    issue_date: today,
+    patient_id: payment.patient_id,
+    issued_externally: false,
+    last_attempt_at: at.toISOString(),
+  };
+  const { error: upError } = await supabase.from("nfse_documents").update(patch).eq("id", documentId);
+  if (upError) {
+    await supabase.from("nfse_documents").update({
+      status: "rejected",
+      rejection_code: "INTERNAL_ERROR",
+      rejection_message: "Falha interna antes do envio.",
+      last_attempt_at: clock().toISOString(),
+    }).eq("id", documentId);
+    throw new Error("document_update_failed");
+  }
+
+  const doc: DocRow = {
+    id: documentId,
+    clinic_id: issuer.clinic_id,
+    issuer_id: issuer.id,
+    environment,
+    dps_id: row.dps_id,
+    dps_number: row.dps_number,
+    competence: body.competence,
+    taker_document_type: taker.docType,
+    taker_document: taker.doc,
+    taker_name: taker.name,
+    dest_document: patch.dest_document,
+    dest_name: patch.dest_name,
+    service_description: body.description,
+    service_value: serviceValue,
+    attempt_count: 0,
+    queued_since: null,
+  };
+  const client = c.deps.makeClient({ env: environment, certPem: ctx.chainPem, keyPem: ctx.keyPem });
+  const result = await sendReservedDps({ supabase, client, clock, log, audit }, ctx, doc, { checkFirst: false });
+  return sendResponse(result);
+}
+
+async function handleTestNote(c: Ctx, raw: Record<string, unknown>): Promise<Response> {
+  const { supabase, log, clock } = c;
+  if (typeof raw.issuer_id !== "string" || !raw.issuer_id) return json(400, { code: "bad_request" });
+  // Fase 1: a nota avulsa é só de produção restrita. Antes de qualquer leitura/escrita.
+  if (raw.environment !== "test") return json(400, { code: "production_disabled" });
+  const body = parseTestNote(raw);
+  if (!body) return invalid();
+
+  let ctx: IssuerContext;
+  try {
+    // Papel owner/admin e recurso "nfse" da clínica checados no helper, antes de ler a credencial/reservar.
+    ctx = await loadIssuerContext(supabase, body.issuerId, c.userId, c.deps.keyB64);
+  } catch (e) {
+    if (e instanceof IssuerAccessError) return forbidden();
+    if (e instanceof NoCertificateError) return json(400, { code: "no_certificate" });
+    throw new Error("context_failed");
+  }
+  const { issuer } = ctx;
+  if (!TEST_NOTE_ALLOWED.includes(issuer.status)) return json(400, { code: "not_verified" });
+  if (!issuer.city_ibge_code) return json(400, { code: "city_missing" });
+  // Certificado vencido: recusa antes de reservar número (nada é gravado).
+  if (certExpired(issuer, clock())) return json(400, { code: "expired" });
+
+  const series = String(issuer.dps_series ?? "1");
+  const { data: reserved, error: reserveError } = await supabase.rpc("nfse_reserve_dps", {
+    p_issuer_id: issuer.id,
+    p_environment: "test",
+    p_financial_transaction_id: null,
+    p_city_ibge: issuer.city_ibge_code,
+    p_doc_type: issuer.document_type,
+    p_doc: issuer.document,
+    p_series: series,
+  });
+  const row = Array.isArray(reserved) ? reserved[0] : reserved;
+  if (reserveError || !row?.document_id) throw new Error("reserve_failed");
+  const documentId: string = row.document_id;
+
+  const audit = (outcome: string, r?: ApiResult<unknown>) =>
+    log.audit(supabase, {
+      action: "NFSE_TEST_EMIT",
+      table_name: "nfse_documents",
+      record_id: documentId,
+      user_id: c.userId,
+      clinic_id: issuer.clinic_id,
+      details: { issuer_id: issuer.id, document_id: documentId, outcome, ...(r ? auditMeta(r) : {}) },
+    });
+
+  const at = clock();
+  const patch = {
+    service_value: body.amount,
+    service_description: body.description,
+    taker_name: body.takerName,
+    taker_document: body.takerCpf,
+    taker_document_type: "cpf",
+    competence: body.competence,
+    issue_date: todayInBrasilia(at),
+    reference_month: body.competence.slice(0, 7) + "-01",
+    issued_externally: false,
+    last_attempt_at: at.toISOString(),
+  };
+  const { error: upError } = await supabase.from("nfse_documents").update(patch).eq("id", documentId);
+  if (upError) {
+    await supabase.from("nfse_documents").update({
+      status: "rejected",
+      rejection_code: "INTERNAL_ERROR",
+      rejection_message: "Falha interna antes do envio.",
+      last_attempt_at: clock().toISOString(),
+    }).eq("id", documentId);
+    throw new Error("document_update_failed");
+  }
+
+  const doc: DocRow = {
+    id: documentId,
+    clinic_id: issuer.clinic_id,
+    issuer_id: issuer.id,
+    environment: "test",
+    dps_id: row.dps_id,
+    dps_number: row.dps_number,
+    competence: body.competence,
+    taker_document_type: "cpf",
+    taker_document: body.takerCpf,
+    taker_name: body.takerName,
+    service_description: body.description,
+    service_value: body.amount,
+    attempt_count: 0,
+    queued_since: null,
+  };
+  const client = c.deps.makeClient({ env: "test", certPem: ctx.chainPem, keyPem: ctx.keyPem });
+  const result = await sendReservedDps({ supabase, client, clock, log, audit }, ctx, doc, { checkFirst: false });
+  return sendResponse(result);
 }
 
 export async function handler(req: Request, deps: Deps): Promise<Response> {
@@ -129,224 +477,21 @@ export async function handler(req: Request, deps: Deps): Promise<Response> {
     } catch {
       return json(400, { code: "bad_request" });
     }
-    if (!raw || typeof raw !== "object" || typeof raw.issuer_id !== "string" || !raw.issuer_id) {
-      return json(400, { code: "bad_request" });
-    }
-    // Fase 1: só produção restrita. Antes de qualquer leitura/escrita.
-    if (raw.environment !== "test") return json(400, { code: "production_disabled" });
-    const body = parseBody(raw);
+    if (!raw || typeof raw !== "object") return json(400, { code: "bad_request" });
+
+    const c: Ctx = { supabase, deps, log, clock, userId: user.id };
+    const mode = raw.mode ?? "test_note";
+    if (mode === "test_note") return await handleTestNote(c, raw);
+    if (mode !== "preview" && mode !== "emit") return json(400, { code: "bad_request" });
+    const ftId = raw.financial_transaction_id;
+    if (typeof ftId !== "string" || !UUID.test(ftId)) return json(400, { code: "bad_request" });
+    if (mode === "preview") return await handlePreview(c, ftId);
+    const body = parseEmit(raw);
     if (!body) return invalid();
-
-    let ctx;
-    try {
-      // Papel owner/admin e recurso "nfse" da clínica checados no helper, antes de ler a credencial/reservar.
-      ctx = await loadIssuerContext(supabase, body.issuerId, user.id, deps.keyB64);
-    } catch (e) {
-      if (e instanceof IssuerAccessError) return json(403, { code: "forbidden" });
-      if (e instanceof NoCertificateError) return json(400, { code: "no_certificate" });
-      throw new Error("context_failed");
-    }
-    const { issuer, chainPem, leafPem, keyPem } = ctx;
-    if (!EMIT_ALLOWED.includes(issuer.status)) return json(400, { code: "not_verified" });
-    if (!issuer.city_ibge_code) return json(400, { code: "city_missing" });
-    // Certificado vencido: recusa antes de reservar número (nada é gravado).
-    if (certExpired(issuer, clock())) return json(400, { code: "expired" });
-
-    const series = String(issuer.dps_series ?? "1");
-    const { data: reserved, error: reserveError } = await supabase.rpc("nfse_reserve_dps", {
-      p_issuer_id: issuer.id,
-      p_environment: "test",
-      p_financial_transaction_id: null,
-      p_city_ibge: issuer.city_ibge_code,
-      p_doc_type: issuer.document_type,
-      p_doc: issuer.document,
-      p_series: series,
-    });
-    const row = Array.isArray(reserved) ? reserved[0] : reserved;
-    if (reserveError || !row?.document_id) throw new Error("reserve_failed");
-    const documentId: string = row.document_id;
-    const dpsIdStr: string = row.dps_id;
-    const dpsNumber = Number(row.dps_number);
-
-    const audit = (outcome: string, r?: ApiResult<unknown>) =>
-      log.audit(supabase, {
-        action: "NFSE_TEST_EMIT",
-        table_name: "nfse_documents",
-        record_id: documentId,
-        user_id: user.id,
-        clinic_id: issuer.clinic_id,
-        details: { issuer_id: issuer.id, document_id: documentId, outcome, ...(r ? auditMeta(r) : {}) },
-      });
-
-    const updateDoc = async (patch: Record<string, unknown>) => {
-      const { error } = await supabase.from("nfse_documents").update(patch).eq("id", documentId);
-      return !error;
-    };
-    const markRejected = (code: string, message: string) =>
-      updateDoc({
-        status: "rejected",
-        rejection_code: code,
-        rejection_message: message,
-        last_attempt_at: clock().toISOString(),
-      });
-
-    const at = clock();
-    if (
-      !(await updateDoc({
-        service_value: body.amount,
-        service_description: body.description,
-        taker_name: body.takerName,
-        taker_document: body.takerCpf,
-        issue_date: todayInBrasilia(at),
-        reference_month: body.competence.slice(0, 7) + "-01",
-        issued_externally: false,
-        last_attempt_at: at.toISOString(),
-      }))
-    ) {
-      await markRejected("INTERNAL_ERROR", "Falha interna antes do envio.");
-      throw new Error("document_update_failed");
-    }
-
-    // Nada foi enviado até aqui: qualquer falha local fecha a reserva como rejeitada.
-    let dpsXml: string;
-    let packed: string;
-    try {
-      dpsXml = buildDpsXml(dpsInputFor(issuer, series, dpsNumber, body, at));
-    } catch (e) {
-      if (e instanceof DpsInputError) {
-        await markRejected("INVALID_INPUT", "Dados do emissor ou da nota inválidos para a DPS.");
-        audit("invalid_input");
-        return invalid();
-      }
-      await markRejected("INTERNAL_ERROR", "Falha interna antes do envio.");
-      throw new Error("build_failed");
-    }
-    try {
-      // Assinatura só com o certificado do titular; a cadeia vai apenas no mTLS.
-      packed = await packXml(signXml(dpsXml, "infDPS", keyPem, leafPem));
-    } catch {
-      await markRejected("INTERNAL_ERROR", "Falha interna antes do envio.");
-      throw new Error("sign_failed");
-    }
-
-    const upload = async (path: string, xml: string): Promise<boolean> => {
-      try {
-        const { error } = await supabase.storage
-          .from(BUCKET)
-          .upload(path, new Blob([xml], { type: "application/xml" }), { contentType: "application/xml", upsert: true });
-        return !error;
-      } catch {
-        return false;
-      }
-    };
-    // 1º segmento = clínica (política de storage por clínica), mesmo prefixo das notas manuais.
-    const base = `${issuer.clinic_id}/nfse-emitidas/test`;
-
-    const client = deps.makeClient({ env: "test", certPem: chainPem, keyPem });
-    const r = await client.postDps(packed);
-    const attemptAt = clock().toISOString();
-
-    if (!r.ok && r.kind === "client_config") {
-      // Falha LOCAL ao montar o mTLS: com certeza nada foi enviado → a reserva fecha como rejeitada.
-      await markRejected("CLIENT_CONFIG", "Falha de configuração do certificado no servidor.");
-      audit("client_config", r);
-      log.error("falha na emissão de teste", { stage: "client_config", document_id: documentId });
-      return json(500, { code: "client_config", document_id: documentId });
-    }
-
-    if (r.ok) {
-      const accessKey = typeof r.data?.chaveAcesso === "string" && r.data.chaveAcesso ? r.data.chaveAcesso : null;
-      let nfseXml: string | null = null;
-      if (typeof r.data?.nfseXmlGZipB64 === "string" && r.data.nfseXmlGZipB64) {
-        try {
-          nfseXml = await unpackXml(r.data.nfseXmlGZipB64);
-        } catch {
-          log.warn("XML da NFS-e devolvido não pôde ser lido", { document_id: documentId });
-        }
-      }
-      let xmlUrl: string | null = null;
-      if (nfseXml) {
-        const path = `${base}/${dpsIdStr}.xml`;
-        if (await upload(path, nfseXml)) xmlUrl = path;
-        else log.warn("falha ao guardar XML da NFS-e", { document_id: documentId });
-      }
-      if (!accessKey) {
-        // 2xx sem chave utilizável (campos da resposta ainda não confirmados): nunca registrar "issued" sem
-        // chave. Fica em verificação com a mesma DPS; o XML devolvido (se houver) já foi guardado.
-        const pending: Record<string, unknown> = {
-          status: "pending_check",
-          rejection_code: null,
-          rejection_message: null,
-          last_attempt_at: attemptAt,
-        };
-        if (xmlUrl) pending.xml_url = xmlUrl;
-        if (!(await updateDoc(pending))) throw new Error("pending_update_failed");
-        audit("ok_without_key_pending_check", r);
-        return json(202, { document_id: documentId, status: "pending_check" });
-      }
-      const issued: Record<string, unknown> = {
-        status: "issued",
-        access_key: accessKey,
-        invoice_number: (nfseXml && nNFSe(nfseXml)) || dpsIdStr,
-        xml_url: xmlUrl,
-        rejection_code: null,
-        rejection_message: null,
-        last_attempt_at: attemptAt,
-      };
-      if (!(await updateDoc(issued))) {
-        // A nota existe no governo: não perder a chave por causa do número (índice único).
-        if (!(await updateDoc({ ...issued, invoice_number: dpsIdStr }))) {
-          log.error("nota emitida mas não registrada", { document_id: documentId, stage: "issued_update_failed" });
-          throw new Error("issued_update_failed");
-        }
-      }
-      if (issuer.status === "verified") {
-        const { error } = await supabase
-          .from("nfse_issuers")
-          .update({ status: "test_ok" })
-          .eq("id", issuer.id)
-          .eq("status", "verified");
-        if (error) log.warn("falha ao marcar emissor test_ok", { issuer_id: issuer.id });
-      }
-      audit("issued", r);
-      return json(200, { document_id: documentId, status: "issued", access_key: accessKey });
-    }
-
-    if (r.kind === "rejected") {
-      const codes = r.codes.map((c) => ({ code: c.code, message: displayMessage(c) }));
-      const first = codes[0] ?? { code: `HTTP_${r.status}`, message: friendlyMessage(`HTTP_${r.status}`) };
-      if (!(await upload(`${base}/rejected/${dpsIdStr}.xml`, dpsXml))) {
-        log.warn("falha ao guardar DPS rejeitada", { document_id: documentId });
-      }
-      if (!(await updateDoc({ status: "rejected", rejection_code: first.code, rejection_message: first.message, last_attempt_at: attemptAt }))) {
-        throw new Error("rejected_update_failed");
-      }
-      audit("rejected", r);
-      return json(200, { document_id: documentId, status: "rejected", codes: codes.length ? codes : [first] });
-    }
-
-    if (r.kind === "auth") {
-      await updateDoc({ status: "rejected", rejection_code: "CERT_REJECTED", rejection_message: friendlyMessage("E1200"), last_attempt_at: attemptAt });
-      audit("certificate_rejected", r);
-      return json(400, { code: "certificate_rejected", document_id: documentId, message: friendlyMessage("E1200") });
-    }
-
-    // unavailable | timeout | network | uncertain: pending_check. Nunca reservar outro número para esta nota;
-    // a verificação posterior consulta /dps primeiro. rejection_* ficam NULL; o motivo vai só na resposta.
-    if (!(await updateDoc({ status: "pending_check", rejection_code: null, rejection_message: null, last_attempt_at: attemptAt }))) {
-      throw new Error("pending_update_failed");
-    }
-    if (r.kind === "unavailable") {
-      audit("unavailable_pending_check", r);
-      const out: Record<string, unknown> = { code: "government_unavailable", document_id: documentId, status: "pending_check" };
-      if (r.retryAfterSeconds !== undefined) out.retryAfterSeconds = r.retryAfterSeconds;
-      return json(503, out);
-    }
-    audit("pending_check", r);
-    return json(202, { document_id: documentId, status: "pending_check" });
+    return await handleEmit(c, body);
   } catch (e) {
     const stage = e instanceof Error && /^[a-z_]+$/.test(e.message) ? e.message : "unexpected";
-    log.error("falha na emissão de teste", { stage });
+    log.error("falha na emissão", { stage });
     return internal();
   }
 }

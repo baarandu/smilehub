@@ -1,4 +1,4 @@
-// Carrega o emissor, confere papel owner/admin na clínica DO EMISSOR e decifra a credencial.
+// Carrega o emissor, confere papel na clínica DO EMISSOR e decifra a credencial.
 // Compartilhado por nfse-verify e pelas funções de emissão. Nunca inclui PEM/exceção em erros.
 import { decryptCredential } from "./crypto.ts";
 import { firstCertPem } from "./pem.ts";
@@ -82,14 +82,12 @@ export type IssuerContext = {
   leafPem: string;
 };
 
-export async function loadIssuerContext(
+async function decryptContext(
   // deno-lint-ignore no-explicit-any
   supabase: any,
-  issuerId: string,
-  userId: string,
+  issuer: IssuerRow,
   keyB64: string,
 ): Promise<IssuerContext> {
-  const issuer = await loadIssuerForAdmin(supabase, issuerId, userId);
   const { data: cred, error: credError } = await supabase
     .from("nfse_issuer_credentials")
     .select("key_ciphertext, key_iv, cert_chain_ciphertext, chain_iv")
@@ -101,4 +99,88 @@ export async function loadIssuerContext(
   const keyPem = await decryptCredential(cred.key_ciphertext, cred.key_iv, issuer.id, "key", keyB64);
   const chainPem = await decryptCredential(cred.cert_chain_ciphertext, cred.chain_iv, issuer.id, "chain", keyB64);
   return { issuer, keyPem, chainPem, leafPem: firstCertPem(chainPem) };
+}
+
+export async function loadIssuerContext(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  issuerId: string,
+  userId: string,
+  keyB64: string,
+): Promise<IssuerContext> {
+  const issuer = await loadIssuerForAdmin(supabase, issuerId, userId);
+  return decryptContext(supabase, issuer, keyB64);
+}
+
+/** Emitir/verificar nota de pagamento: não dentista-só, não viewer. O owner legado vale como admin. */
+export const EMIT_ROLES = ["admin", "manager", "assistant", "editor"] as const;
+/** Cancelar / retirar da fila / registrar cancelamento. */
+export const CANCEL_ROLES = ["admin", "manager"] as const;
+
+function hasRole(roles: string[], allowed: readonly string[]): boolean {
+  return roles.some((r) => allowed.includes(r) || r === "owner");
+}
+
+/**
+ * Emissor da conta (kind='account') da clínica, para um membro com papel em `roles` e a clínica com o
+ * recurso "nfse". Sem emissor, não membro, sem papel ou sem o recurso: o mesmo IssuerAccessError.
+ * Não lê a credencial (a prévia não precisa dela).
+ */
+export async function loadIssuerForMember(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  clinicId: string,
+  userId: string,
+  roles: readonly string[],
+): Promise<IssuerRow> {
+  const { data: membership, error: memberError } = await supabase
+    .from("clinic_users")
+    .select("role, roles")
+    .eq("user_id", userId)
+    .eq("clinic_id", clinicId)
+    .maybeSingle();
+  if (memberError || !membership) throw new IssuerAccessError();
+  const userRoles: string[] = membership.roles || (membership.role ? [membership.role] : []);
+  if (!hasRole(userRoles, roles)) throw new IssuerAccessError();
+
+  const { data: feature, error: featureError } = await supabase
+    .from("clinic_features")
+    .select("clinic_id")
+    .eq("clinic_id", clinicId)
+    .eq("feature", NFSE_FEATURE)
+    .maybeSingle();
+  if (featureError || !feature) throw new IssuerAccessError();
+
+  const { data: issuer, error: issuerError } = await supabase
+    .from("nfse_issuers")
+    .select("*")
+    .eq("clinic_id", clinicId)
+    .eq("kind", "account")
+    .maybeSingle();
+  if (issuerError || !issuer) throw new IssuerAccessError();
+  return issuer as IssuerRow;
+}
+
+export async function loadIssuerContextForMember(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  clinicId: string,
+  userId: string,
+  keyB64: string,
+  roles: readonly string[],
+): Promise<IssuerContext> {
+  const issuer = await loadIssuerForMember(supabase, clinicId, userId, roles);
+  return decryptContext(supabase, issuer, keyB64);
+}
+
+/** Sem usuário: só para o job da fila/verificação (service role). */
+export async function loadIssuerContextForServer(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  issuerId: string,
+  keyB64: string,
+): Promise<IssuerContext> {
+  const { data: issuer, error } = await supabase.from("nfse_issuers").select("*").eq("id", issuerId).maybeSingle();
+  if (error || !issuer) throw new IssuerAccessError();
+  return decryptContext(supabase, issuer as IssuerRow, keyB64);
 }

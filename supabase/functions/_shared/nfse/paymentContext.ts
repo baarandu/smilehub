@@ -1,0 +1,121 @@
+// Ambiente efetivo e dados do pagamento para a emissão por pagamento (prévia e emissão).
+// Os bloqueios vêm do banco (nfse_payment_blocks): mesma regra da reserva, sem cópia em TypeScript.
+import type { IssuerRow } from "./issuerContext.ts";
+
+export type NfseEnvironment = "test" | "production";
+
+export type Block =
+  | "not_income"
+  | "patient_credit"
+  | "payment_date_missing"
+  | "active_note"
+  | "external_note"
+  | "before_cutoff"
+  | "cutoff_not_set";
+
+export type PaymentRow = {
+  id: string;
+  clinic_id: string;
+  type: string | null;
+  category: string | null;
+  date: string | null;
+  amount: number | string | null;
+  description: string | null;
+  patient_id: string | null;
+  payer_is_patient: boolean | null;
+  payer_type: string | null;
+  payer_name: string | null;
+  payer_cpf_decrypted: string | null;
+};
+
+export type PaymentEmission = {
+  payment: PaymentRow;
+  patient: { name: string; cpf: string | null } | null;
+  /** Ordem da reserva: o 1º é o que nfse_reserve_dps faria. */
+  blocks: Block[];
+  /** Nota do app ativa neste (pagamento, ambiente). */
+  existing?: { document_id: string; status: string };
+};
+
+export class PaymentAccessError extends Error {
+  constructor() {
+    super("payment_access");
+    this.name = "PaymentAccessError";
+  }
+}
+
+const ACTIVE = ["processing", "pending_check", "queued", "issued"];
+
+/** production só com a chave global ligada E o emissor em production; qualquer dúvida → test. */
+export async function resolveEnvironment(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  issuer: Pick<IssuerRow, "status">,
+): Promise<NfseEnvironment> {
+  if (issuer.status !== "production") return "test";
+  const { data, error } = await supabase.rpc("nfse_production_enabled");
+  return !error && data === true ? "production" : "test";
+}
+
+/** Clínica do pagamento (para checar o acesso antes de ler qualquer outro dado). Inexistente → PaymentAccessError. */
+export async function paymentClinicId(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  ftId: string,
+): Promise<string> {
+  const { data, error } = await supabase.from("financial_transactions").select("clinic_id").eq("id", ftId).maybeSingle();
+  if (error) throw new Error("payment_load_failed");
+  if (!data?.clinic_id) throw new PaymentAccessError();
+  return data.clinic_id as string;
+}
+
+export async function loadPaymentForEmission(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  ftId: string,
+  clinicId: string,
+  environment: NfseEnvironment,
+): Promise<PaymentEmission> {
+  const { data: payment, error } = await supabase
+    .from("financial_transactions_secure")
+    .select(
+      "id, clinic_id, type, category, date, amount, description, patient_id, payer_is_patient, payer_type, payer_name, payer_cpf_decrypted",
+    )
+    .eq("id", ftId)
+    .eq("clinic_id", clinicId)
+    .maybeSingle();
+  if (error) throw new Error("payment_load_failed");
+  if (!payment) throw new PaymentAccessError();
+
+  let patient: PaymentEmission["patient"] = null;
+  if (payment.patient_id) {
+    const { data: p, error: pError } = await supabase
+      .from("patients_secure")
+      .select("name, cpf")
+      .eq("id", payment.patient_id)
+      .eq("clinic_id", clinicId)
+      .maybeSingle();
+    if (pError) throw new Error("patient_load_failed");
+    if (p) patient = { name: p.name ?? "", cpf: p.cpf ?? null };
+  }
+
+  const { data: blocks, error: bError } = await supabase.rpc("nfse_payment_blocks", {
+    p_financial_transaction_id: ftId,
+    p_environment: environment,
+  });
+  if (bError || !Array.isArray(blocks)) throw new Error("blocks_failed");
+
+  const out: PaymentEmission = { payment: payment as PaymentRow, patient, blocks: blocks as Block[] };
+  if (blocks.includes("active_note")) {
+    const { data: docs, error: dError } = await supabase
+      .from("nfse_documents")
+      .select("id, status, issuer_id")
+      .eq("financial_transaction_id", ftId)
+      .eq("environment", environment);
+    if (dError) throw new Error("document_load_failed");
+    // deno-lint-ignore no-explicit-any
+    const active = (docs ?? []).find((d: any) => d.issuer_id && ACTIVE.includes(d.status));
+    if (active) out.existing = { document_id: active.id, status: active.status };
+  }
+  return out;
+}
