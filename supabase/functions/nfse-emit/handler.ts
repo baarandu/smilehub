@@ -92,7 +92,7 @@ function dpsInputFor(issuer: IssuerRow, series: string, number: number, body: Em
     number,
     issuedAt: at,
     competence: body.competence,
-    taker: { cpf: body.takerCpf, name: body.takerName },
+    taker: { docType: "cpf", doc: body.takerCpf, name: body.takerName },
     service: { nationalCode: issuer.service_code, description: body.description },
     amount: body.amount,
   };

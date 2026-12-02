@@ -30,7 +30,10 @@ export type DpsInput = {
   number: number;
   issuedAt: Date; // vira dhEmi em -03:00
   competence: string; // YYYY-MM-DD
-  taker: { cpf: string; name: string };
+  taker: { docType: "cpf" | "cnpj"; doc: string; name: string };
+  // Destinatário (pagador ≠ paciente), opcional e desligado por padrão. Só existe no leiaute da produção
+  // restrita: em production lança DpsInputError (falha fechada até a virada do leiaute).
+  dest?: { cpf: string; name: string };
   service: { nationalCode: string; description: string };
   amount: number; // 2 casas
 };
@@ -43,7 +46,7 @@ export const SAMPLE: DpsInput = {
   number: 1,
   issuedAt: new Date("2026-12-01T13:00:00Z"),
   competence: "2026-12-01",
-  taker: { cpf: "12345678909", name: "Maria da Silva" },
+  taker: { docType: "cpf", doc: "12345678909", name: "Maria da Silva" },
   service: { nationalCode: "041201", description: "Tratamento odontológico – manutenção" },
   amount: 150,
 };
@@ -133,11 +136,27 @@ export function buildDpsXml(i: DpsInput): string {
   el(reg, "regEspTrib", i.issuer.specialRegime ?? "0");
 
   const toma = el(inf, "toma");
-  el(toma, "CPF", i.taker.cpf);
+  const takerLen = i.taker.docType === "cnpj" ? 14 : 11;
+  if (!new RegExp(`^\\d{${takerLen}}$`).test(i.taker.doc)) {
+    throw new DpsInputError(`documento do tomador deve ter ${takerLen} dígitos`);
+  }
+  el(toma, i.taker.docType === "cnpj" ? "CNPJ" : "CPF", i.taker.doc);
   el(toma, "xNome", sanitizeXmlText(i.taker.name));
-  // Produção restrita: indDest obrigatório. 0 = destinatário é o próprio tomador.
-  // TODO fase 2: pagador ≠ paciente → indDest 1 + grupo dest (paciente).
-  if (i.environment === "test") el(inf, "indDest", "0");
+  // Produção restrita: indDest obrigatório. 0 = destinatário é o próprio tomador; 1 = grupo dest informado.
+  if (i.dest && i.environment === "production") {
+    throw new DpsInputError("destinatário (dest) só existe no leiaute da produção restrita");
+  }
+  if (i.environment === "test") {
+    if (i.dest) {
+      if (!/^\d{11}$/.test(i.dest.cpf)) throw new DpsInputError("CPF do destinatário deve ter 11 dígitos");
+      el(inf, "indDest", "1");
+      const dest = el(inf, "dest");
+      el(dest, "CPF", i.dest.cpf);
+      el(dest, "xNome", sanitizeXmlText(i.dest.name));
+    } else {
+      el(inf, "indDest", "0");
+    }
+  }
 
   const serv = el(inf, "serv");
   el(el(serv, "locPrest"), "cLocPrestacao", i.cityIbge);

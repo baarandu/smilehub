@@ -110,3 +110,54 @@ Deno.test("produção nunca declara tributos inventados: ME/EPP sem alíquota e 
   assertThrows(() => buildDpsXml({ ...SAMPLE, environment: "production", issuer: { ...SAMPLE.issuer, simplesOption: "1", approxTaxRate: 10 } }), DpsInputError);
   assertThrows(() => buildDpsXml({ ...SAMPLE, issuer: { ...SAMPLE.issuer, approxTaxRate: 100 } }), DpsInputError);
 });
+
+const TAKER_CNPJ = { docType: "cnpj" as const, doc: "11222333000181", name: "Empresa Teste Ltda" };
+const DEST = { cpf: "52998224725", name: "Paciente Teste" };
+
+Deno.test("tomador CNPJ sai em toma/CNPJ e valida no XSD (produção e prodrest)", async () => {
+  const test = buildDpsXml({ ...SAMPLE, taker: TAKER_CNPJ });
+  assertStringIncludes(test, "<toma><CNPJ>11222333000181</CNPJ><xNome>Empresa Teste Ltda</xNome></toma>");
+  assertEquals((await validateXsd(test, "dpsProdRest")).ok, true);
+  const prod = buildDpsXml({
+    ...SAMPLE,
+    environment: "production",
+    issuer: { ...SAMPLE.issuer, approxTaxRate: 6 },
+    taker: TAKER_CNPJ,
+  });
+  assertStringIncludes(prod, "<toma><CNPJ>11222333000181</CNPJ>");
+  const r = await validateXsd(prod, "dps");
+  assertEquals(r.ok, true, r.stderr);
+});
+
+Deno.test("documento do tomador com tamanho errado para o tipo lança DpsInputError", () => {
+  assertThrows(() => buildDpsXml({ ...SAMPLE, taker: { ...TAKER_CNPJ, doc: "12345678909" } }), DpsInputError);
+  assertThrows(() => buildDpsXml({ ...SAMPLE, taker: { docType: "cpf", doc: "11222333000181", name: "X" } }), DpsInputError);
+});
+
+Deno.test("sem dest: indDest=0 e nenhum <dest>", () => {
+  const xml = buildDpsXml(SAMPLE);
+  assertStringIncludes(xml, "<indDest>0</indDest><serv>");
+  assertEquals(xml.includes("<dest>"), false);
+});
+
+Deno.test("com dest em teste: indDest=1 seguido de <dest><CPF>…</CPF><xNome>…</xNome></dest>, válido em xsd/prodrest", async () => {
+  const xml = buildDpsXml({ ...SAMPLE, dest: DEST });
+  assertStringIncludes(xml, "<indDest>1</indDest><dest><CPF>52998224725</CPF><xNome>Paciente Teste</xNome></dest><serv>");
+  const r = await validateXsd(xml, "dpsProdRest");
+  assertEquals(r.ok, true, r.stderr);
+});
+
+Deno.test("dest em produção lança DpsInputError", () => {
+  assertThrows(
+    () => buildDpsXml({ ...SAMPLE, environment: "production", issuer: { ...SAMPLE.issuer, approxTaxRate: 6 }, dest: DEST }),
+    DpsInputError,
+  );
+});
+
+Deno.test("approxTaxRate 6.5 → <pTotTribSN>6.50</pTotTribSN>", () => {
+  assertStringIncludes(buildDpsXml({ ...SAMPLE, issuer: { ...SAMPLE.issuer, approxTaxRate: 6.5 } }), "<pTotTribSN>6.50</pTotTribSN>");
+});
+
+Deno.test("simplesApuracao '2' → <regApTribSN>2</regApTribSN>", () => {
+  assertStringIncludes(buildDpsXml({ ...SAMPLE, issuer: { ...SAMPLE.issuer, simplesApuracao: "2" } }), "<regApTribSN>2</regApTribSN>");
+});
