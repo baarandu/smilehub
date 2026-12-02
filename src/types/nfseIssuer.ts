@@ -21,6 +21,10 @@ export interface NfseIssuerInput {
   service_code: string;
   iss_rate: number | null;
   default_description: string | null;
+  approx_tax_rate: number | null;
+  simples_apuracao: '1' | '2' | '3' | null;
+  send_patient_as_dest: boolean;
+  app_emission_start_date: string | null;
 }
 
 export interface NfseApiError {

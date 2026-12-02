@@ -4,6 +4,7 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/com
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
+import { Switch } from '@/components/ui/switch';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -16,10 +17,10 @@ import { incomeTaxService } from '@/services/incomeTaxService';
 import { NfseFunctionError } from '@/services/nfseIssuers';
 import {
   useNfseIssuer, useSaveNfseIssuer, useUploadNfseCertificate, useVerifyNfseIssuer,
-  useEmitNfseTest, useCancelNfseTest, useNfseTestNotes,
+  useEmitNfseTest, useCancelNfseTest, useNfseTestNotes, useNfseProductionEnabled,
 } from '@/hooks/useNfseIssuer';
 import type { NfseIssuer, NfseIssuerInput, NfsePersonKind } from '@/types/nfseIssuer';
-import { nextStepFor, statusLabel, certDaysLeft } from './nfseIssuerStatus';
+import { nextStepFor, statusLabel, certDaysLeft, productionLockMessage } from './nfseIssuerStatus';
 import { nfseErrorMessage } from './nfseErrorMessages';
 import { NfseCertificateUpload } from './NfseCertificateUpload';
 import { loadMunicipios, findMunicipioCode, isKnownMunicipio, normalizeUf, type Municipio } from './municipios';
@@ -45,12 +46,17 @@ export interface FormState {
   service_code: string;
   iss_rate: string;
   default_description: string;
+  approx_tax_rate: string;
+  simples_apuracao: string;
+  send_patient_as_dest: boolean;
+  app_emission_start_date: string;
 }
 
 const EMPTY: FormState = {
   person_kind: 'pj', document: '', holder_cpf: '', legal_name: '', municipal_registration: '',
   city_ibge_code: '', address_uf: '', tax_regime: 'simples', simples_anexo: '', special_regime: '0',
   service_code: '041201', iss_rate: '', default_description: 'Serviços odontológicos',
+  approx_tax_rate: '', simples_apuracao: '1', send_patient_as_dest: false, app_emission_start_date: '',
 };
 
 function fromIssuer(i: NfseIssuer): FormState {
@@ -61,6 +67,10 @@ function fromIssuer(i: NfseIssuer): FormState {
     address_uf: i.address_uf ?? '', tax_regime: i.tax_regime, simples_anexo: i.simples_anexo ?? '',
     special_regime: i.special_regime, service_code: i.service_code,
     iss_rate: i.iss_rate == null ? '' : String(i.iss_rate), default_description: i.default_description ?? '',
+    approx_tax_rate: i.approx_tax_rate == null ? '' : String(i.approx_tax_rate),
+    simples_apuracao: i.simples_apuracao ?? '1',
+    send_patient_as_dest: i.send_patient_as_dest === true,
+    app_emission_start_date: i.app_emission_start_date ?? '',
   };
 }
 
@@ -82,6 +92,7 @@ export function toInput(f: FormState): NfseIssuerInput {
   const isPf = f.person_kind === 'pf';
   const regime = f.person_kind === 'pfae' ? 'pf_contribuinte' : isPf ? 'pf_nao_contribuinte' : f.tax_regime;
   const rate = f.iss_rate.trim().replace(',', '.');
+  const approx = f.approx_tax_rate.trim().replace(',', '.');
   return {
     document_type: isPf ? 'cpf' : 'cnpj',
     document: digits(f.document),
@@ -97,14 +108,41 @@ export function toInput(f: FormState): NfseIssuerInput {
     service_code: f.service_code.trim(),
     iss_rate: rate === '' ? null : Number(rate),
     default_description: f.default_description.trim() || null,
+    approx_tax_rate: regime === 'simples' && approx !== '' ? Math.round(Number(approx) * 100) / 100 : null,
+    simples_apuracao: regime === 'simples' ? ((['1', '2', '3'] as const).find((v) => v === f.simples_apuracao) ?? '1') : null,
+    send_patient_as_dest: f.send_patient_as_dest,
+    app_emission_start_date: f.app_emission_start_date || null,
   };
 }
 
+/** Alíquota aproximada válida: vazia, ou número de 0 a 99,99. */
+export function approxRateInvalid(raw: string): boolean {
+  const t = raw.trim().replace(',', '.');
+  if (t === '') return false;
+  const n = Number(t);
+  return !Number.isFinite(n) || n < 0 || n >= 100;
+}
+
+function todayLocal(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** Data de corte no passado só é aceita se for exatamente a já salva (nunca uma data nova anterior a hoje). */
+export function cutoffInvalid(saved: string, cur: string, today: string = todayLocal()): boolean {
+  return cur !== '' && cur !== saved && cur < today;
+}
+
 const FISCAL_KEYS: (keyof FormState)[] = ['city_ibge_code', 'municipal_registration', 'document', 'person_kind', 'holder_cpf'];
-const NOTE_KEYS: (keyof FormState)[] = ['tax_regime', 'simples_anexo', 'special_regime', 'service_code', 'iss_rate', 'default_description'];
+const NOTE_KEYS: (keyof FormState)[] = ['tax_regime', 'simples_anexo', 'special_regime', 'service_code', 'iss_rate', 'default_description',
+  'simples_apuracao', 'approx_tax_rate', 'send_patient_as_dest'];
 
 export function fiscalChangeWarning(status: string, saved: FormState, cur: FormState, hasCert = false): string | null {
-  const norm = (k: keyof FormState, f: FormState) => (k === 'document' || k === 'holder_cpf' ? digits(f[k]) : f[k].trim());
+  const norm = (k: keyof FormState, f: FormState) => {
+    const v = f[k];
+    if (typeof v === 'boolean') return String(v);
+    return k === 'document' || k === 'holder_cpf' ? digits(v) : v.trim();
+  };
   const changed = (keys: (keyof FormState)[]) => keys.some((k) => norm(k, saved) !== norm(k, cur));
   if (hasCert && changed(['document', 'person_kind', 'holder_cpf'])) {
     return 'Isso apagará o certificado enviado e exigirá novo envio, nova verificação e nova nota de teste.';
@@ -137,6 +175,7 @@ function NfseIssuerSettingsContent() {
     queryFn: () => incomeTaxService.getFiscalProfile(),
     enabled: !!clinicId && !issuer && !isLoading,
   });
+  const { data: productionEnabled = false } = useNfseProductionEnabled();
   const save = useSaveNfseIssuer(clinicId, issuer?.id);
   const upload = useUploadNfseCertificate(clinicId);
   const verify = useVerifyNfseIssuer(clinicId);
@@ -191,7 +230,10 @@ function NfseIssuerSettingsContent() {
   const docLen = form.person_kind === 'pf' ? 11 : 14;
   const docInvalid = digits(form.document).length !== docLen;
   const holderInvalid = form.person_kind === 'pfae' && digits(form.holder_cpf).length !== 11;
-  const formInvalid = cityInvalid || docInvalid || holderInvalid || !form.legal_name.trim() || !/^\d{6}$/.test(form.service_code);
+  const isSimples = form.person_kind === 'pj' && form.tax_regime === 'simples';
+  const rateInvalid = isSimples && approxRateInvalid(form.approx_tax_rate);
+  const cutoffBad = cutoffInvalid(issuer?.app_emission_start_date ?? '', form.app_emission_start_date);
+  const formInvalid = rateInvalid || cutoffBad || cityInvalid || docInvalid || holderInvalid || !form.legal_name.trim() || !/^\d{6}$/.test(form.service_code);
 
   const warning = useMemo(
     () => (issuer ? fiscalChangeWarning(issuer.status, fromIssuer(issuer), form, !!issuer.cert_valid_until) : null),
@@ -223,7 +265,7 @@ function NfseIssuerSettingsContent() {
   const handleVerify = async () => {
     try {
       const r = await verify.mutateAsync(issuer!.id);
-      if (r.convenio) toast({ title: 'Verificado', description: 'Certificado e município verificados.' });
+      if (r.convenio === true) toast({ title: 'Verificado', description: 'Certificado e município verificados.' });
       else toast({ variant: 'destructive', title: 'Município sem convênio', description: r.message ?? 'Município não conveniado.' });
     } catch (e) { fail(e); }
   };
@@ -254,9 +296,14 @@ function NfseIssuerSettingsContent() {
         issuerId: issuer!.id, takerCpf: digits(takerCpf), takerName: takerName.trim(), description: description.trim(),
         amount: Math.round(amountNumber * 100) / 100, competence: `${competence}-01`,
       });
-      if (r.status === 'pending_check') setNoteMsg(nfseErrorMessage({ code: 'pending_check' }));
-      else if (r.status === 'rejected') setNoteMsg(nfseErrorMessage({ code: 'note_rejected', codes: r.codes }));
-      else setNoteMsg('Nota de teste emitida (sem validade fiscal).');
+      // só 'issued' é "emitida"; fila, verificação e processamento nunca (R8)
+      switch (r.outcome) {
+        case 'issued': setNoteMsg('Nota de teste emitida (sem validade fiscal).'); break;
+        case 'queued': setNoteMsg(nfseErrorMessage({ code: 'queued' })); break;
+        case 'rejected': setNoteMsg(nfseErrorMessage({ code: 'note_rejected', codes: r.codes })); break;
+        case 'processing': setNoteMsg('Nota em processamento. Aguarde e confira a lista abaixo.'); break;
+        default: setNoteMsg(nfseErrorMessage({ code: 'pending_check' }));
+      }
     } catch (e) {
       setNoteMsg(e instanceof NfseFunctionError ? nfseErrorMessage(e.payload) : nfseErrorMessage({ code: 'internal_error' }));
     }
@@ -267,10 +314,11 @@ function NfseIssuerSettingsContent() {
     if (!cancelId) return;
     setNoteMsg(null);
     try {
-      await cancel.mutateAsync({ documentId: cancelId, justificativa: justificativa.trim() });
+      const r = await cancel.mutateAsync({ documentId: cancelId, justificativa: justificativa.trim() });
       setCancelId(null);
       setJustificativa('');
-      setNoteMsg('Nota de teste cancelada.');
+      // 'cancelada' só com confirmação do governo; 202 cancel_unconfirmed é verificação (R8)
+      setNoteMsg(r.outcome === 'canceled' ? 'Nota de teste cancelada.' : nfseErrorMessage({ code: 'cancel_unconfirmed' }));
     } catch (e) {
       setNoteMsg(e instanceof NfseFunctionError ? nfseErrorMessage(e.payload) : nfseErrorMessage({ code: 'internal_error' }));
     }
@@ -403,6 +451,43 @@ function NfseIssuerSettingsContent() {
             <Label htmlFor="nfse-rate">Alíquota ISS (%)</Label>
             <Input id="nfse-rate" inputMode="decimal" value={form.iss_rate} onChange={(e) => set('iss_rate', e.target.value)} />
           </div>
+          {isSimples && (
+            <>
+              <div className="space-y-1">
+                <Label htmlFor="nfse-approx">Alíquota aproximada do Simples (%)</Label>
+                <Input id="nfse-approx" inputMode="decimal" value={form.approx_tax_rate}
+                  onChange={(e) => set('approx_tax_rate', e.target.value)} aria-invalid={rateInvalid} />
+                {rateInvalid && <p role="alert" className="text-xs text-destructive">Informe de 0 a 99,99.</p>}
+              </div>
+              <div className="space-y-1">
+                <Label>Regime de apuração do Simples</Label>
+                <Select value={form.simples_apuracao || '1'} onValueChange={(v) => set('simples_apuracao', v)}>
+                  <SelectTrigger aria-label="Regime de apuração do Simples"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="1">Tudo pelo Simples</SelectItem>
+                    <SelectItem value="2">ISS fora do Simples</SelectItem>
+                    <SelectItem value="3">Tudo fora do Simples</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </>
+          )}
+          <div className="space-y-1 sm:col-span-2">
+            <div className="flex items-center justify-between gap-3">
+              <Label htmlFor="nfse-dest">Enviar o paciente como destinatário quando ele não for quem pagou</Label>
+              <Switch id="nfse-dest" checked={form.send_patient_as_dest}
+                onCheckedChange={(v) => set('send_patient_as_dest', v)} />
+            </div>
+            <p className="text-xs text-muted-foreground">Só ligue se o contador orientar. O CPF do paciente (ex.: filho menor) passa a aparecer na nota.</p>
+          </div>
+          <div className="space-y-1 sm:col-span-2">
+            <Label htmlFor="nfse-cutoff">Emitir pelo sistema a partir de</Label>
+            <Input id="nfse-cutoff" type="date" value={form.app_emission_start_date}
+              onChange={(e) => set('app_emission_start_date', e.target.value)} aria-invalid={cutoffBad} />
+            <p className="text-xs text-muted-foreground">Pagamentos anteriores ficam como emitidos fora do sistema</p>
+            <p className="text-xs text-amber-700">Use a data em que a clínica começa a emitir pelo sistema (o dia da virada ou depois). Nunca uma data no passado: pagamentos antigos já marcados podem voltar como pendentes e gerar nota em dobro.</p>
+            {cutoffBad && <p role="alert" className="text-xs text-destructive">Data anterior a hoje não é permitida.</p>}
+          </div>
           <div className="space-y-1 sm:col-span-2">
             <Label htmlFor="nfse-desc">Descrição padrão do serviço</Label>
             <Input id="nfse-desc" value={form.default_description} onChange={(e) => set('default_description', e.target.value)} />
@@ -509,7 +594,9 @@ function NfseIssuerSettingsContent() {
           </div>
         )}
 
-        <p className="text-sm text-muted-foreground">Emissão em produção será liberada na próxima etapa</p>
+        {productionLockMessage(productionEnabled) && (
+          <p className="text-sm text-muted-foreground">{productionLockMessage(productionEnabled)}</p>
+        )}
       </CardContent>
     </Card>
   );

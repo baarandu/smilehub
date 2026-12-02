@@ -102,6 +102,14 @@ export const nfseIssuersService = {
     return (data as NfseIssuer | null) ?? null;
   },
 
+  /** Chave única de produção, lida do servidor. Qualquer falha conta como desligada. */
+  async productionEnabled(): Promise<boolean> {
+    const { data, error } = await (supabase as unknown as { rpc: (f: string) => Promise<{ data: unknown; error: unknown }> })
+      .rpc('nfse_production_enabled');
+    if (error) return false;
+    return data === true;
+  },
+
   async listTestNotes(issuerId: string): Promise<NfseTestNote[]> {
     // nfse_documents ainda não está em types/database.ts
     const { data, error } = await (supabase as unknown as { from: (t: string) => any })

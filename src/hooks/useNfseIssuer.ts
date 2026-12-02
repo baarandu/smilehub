@@ -69,3 +69,11 @@ export function useNfseTestNotes(clinicId: string | null | undefined, issuerId: 
     enabled: !!issuerId,
   });
 }
+
+export function useNfseProductionEnabled() {
+  return useQuery({
+    queryKey: ['nfse-production-enabled'],
+    queryFn: () => nfseIssuersService.productionEnabled(),
+    staleTime: 60_000,
+  });
+}

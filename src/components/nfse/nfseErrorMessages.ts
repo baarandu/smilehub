@@ -19,7 +19,7 @@ const MESSAGES: Record<string, string> = {
   invalid_input: 'Dados da nota inválidos. Confira CPF, nome, valor e descrição.',
   bad_request: 'Requisição inválida.',
   production_disabled: 'Emissão em produção ainda não está liberada.',
-  pending_check: 'Nota em verificação',
+  pending_check: 'Aguardando resposta do governo. O sistema confere sozinho; não emita de novo.',
   cancel_unconfirmed: 'Cancelamento em verificação — o governo não confirmou. Tente novamente mais tarde.',
   not_cancelable: 'Esta nota não pode ser cancelada.',
   invalid_justificativa: 'A justificativa deve ter entre 15 e 255 caracteres.',

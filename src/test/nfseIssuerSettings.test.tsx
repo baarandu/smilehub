@@ -6,6 +6,10 @@ import type { NfseIssuer } from '@/types/nfseIssuer';
 let issuer: NfseIssuer | null = null;
 let notes: unknown[] = [];
 let profile: unknown = null;
+const emitFn = vi.fn();
+const cancelFn = vi.fn();
+const verifyFn = vi.fn();
+const saveFn = vi.fn();
 
 // cmdk/radix precisam disto no jsdom
 globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -22,10 +26,13 @@ vi.mock('@/hooks/useClinicFeature', () => ({ useClinicFeature: () => ({ enabled:
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 vi.mock('@/hooks/useNfseIssuer', () => {
   const m = () => ({ mutateAsync: vi.fn(), isPending: false });
+  const mk2 = (fn: () => unknown) => () => ({ mutateAsync: (...a: unknown[]) => (fn() as (...x: unknown[]) => unknown)(...a), isPending: false });
   return {
+    useNfseProductionEnabled: () => ({ data: false }),
+    useSaveNfseIssuer: mk2(() => saveFn), useVerifyNfseIssuer: mk2(() => verifyFn),
+    useEmitNfseTest: mk2(() => emitFn), useCancelNfseTest: mk2(() => cancelFn),
     useNfseIssuer: () => ({ data: issuer, isLoading: false }),
-    useSaveNfseIssuer: m, useUploadNfseCertificate: m, useVerifyNfseIssuer: m,
-    useEmitNfseTest: m, useCancelNfseTest: m,
+    useUploadNfseCertificate: m,
     useNfseTestNotes: () => ({ data: notes }),
   };
 });
@@ -39,7 +46,8 @@ const mk = (over: Partial<NfseIssuer>): NfseIssuer => ({
   id: 'i1', clinic_id: 'c1', kind: 'account', document_type: 'cnpj', document: '12345678000195',
   person_kind: 'pj', holder_cpf: null, legal_name: 'Clínica X', municipal_registration: '123',
   city_ibge_code: '3550308', address_uf: 'SP', tax_regime: 'simples', simples_anexo: 'III',
-  special_regime: '0', service_code: '041201', iss_rate: 2, default_description: 'Serviços odontológicos',
+  special_regime: '0', service_code: '041201', iss_rate: 2,
+  approx_tax_rate: 4, simples_apuracao: '1', send_patient_as_dest: false, app_emission_start_date: null, default_description: 'Serviços odontológicos',
   status: 'draft', cert_valid_until: null, cert_subject: null, cert_document: null,
   ...over,
 } as unknown as NfseIssuer);
@@ -49,7 +57,7 @@ function renderIt() {
   return render(<QueryClientProvider client={qc}><NfseIssuerSettings /></QueryClientProvider>);
 }
 
-beforeEach(() => { issuer = null; notes = []; profile = null; });
+beforeEach(() => { issuer = null; notes = []; profile = null; emitFn.mockReset(); cancelFn.mockReset(); verifyFn.mockReset(); saveFn.mockReset(); });
 
 describe('NfseIssuerSettings', () => {
   it('emissor draft sem certificado: mostra Enviar certificado e nenhum botão de produção', () => {
@@ -57,7 +65,7 @@ describe('NfseIssuerSettings', () => {
     renderIt();
     expect(screen.getByRole('button', { name: /enviar certificado/i })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /produção/i })).toBeNull();
-    expect(screen.getByText(/Emissão em produção será liberada na próxima etapa/)).toBeInTheDocument();
+    expect(screen.getByText('Emissão com validade fiscal ainda bloqueada')).toBeInTheDocument();
   });
 
   it('emissor verified: alterar município mostra aviso antes de salvar', async () => {
@@ -80,7 +88,7 @@ describe('NfseIssuerSettings', () => {
   it('emissor test_ok: alterar alíquota avisa só nova nota de teste', () => {
     issuer = mk({ status: 'test_ok', cert_valid_until: '2099-01-01T00:00:00Z' });
     renderIt();
-    fireEvent.change(screen.getByLabelText(/alíquota/i), { target: { value: '3' } });
+    fireEvent.change(screen.getByLabelText(/Alíquota ISS/i), { target: { value: '3' } });
     expect(screen.getByText(/^Isso exigirá nova nota de teste\.$/)).toBeInTheDocument();
   });
 
@@ -116,5 +124,163 @@ describe('NfseIssuerSettings', () => {
     renderIt();
     await waitFor(() => expect(screen.getByLabelText(/^CNPJ$/)).toHaveValue('12345678000195'));
     expect(screen.queryByText(/Código IBGE:/)).toBeNull();
+  });
+  describe('Simples, destinatário e data de corte', () => {
+    const saveBtn = () => screen.getByRole('button', { name: /salvar emissor/i });
+    const today = () => {
+      const d = new Date();
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    };
+
+    it('campos do Simples só aparecem com regime simples', () => {
+      issuer = mk({ tax_regime: 'simples' });
+      const { unmount } = renderIt();
+      expect(screen.getByLabelText('Alíquota aproximada do Simples (%)')).toBeInTheDocument();
+      expect(screen.getByRole('combobox', { name: /regime de apuração do simples/i })).toBeInTheDocument();
+      expect(screen.getByText('Tudo pelo Simples')).toBeInTheDocument();
+      unmount();
+      issuer = mk({ tax_regime: 'mei' });
+      renderIt();
+      expect(screen.queryByLabelText('Alíquota aproximada do Simples (%)')).toBeNull();
+      expect(screen.queryByRole('combobox', { name: /regime de apuração do simples/i })).toBeNull();
+    });
+
+    it.each(['100', '-1', 'abc'])('alíquota aproximada %s bloqueia salvar', async (v) => {
+      issuer = mk({});
+      renderIt();
+      await screen.findByText('São Paulo');
+      expect(saveBtn()).not.toBeDisabled();
+      fireEvent.change(screen.getByLabelText('Alíquota aproximada do Simples (%)'), { target: { value: v } });
+      expect(saveBtn()).toBeDisabled();
+    });
+
+    it('alíquota 99,99 é aceita', async () => {
+      issuer = mk({});
+      renderIt();
+      await screen.findByText('São Paulo');
+      fireEvent.change(screen.getByLabelText('Alíquota aproximada do Simples (%)'), { target: { value: '99,99' } });
+      expect(saveBtn()).not.toBeDisabled();
+    });
+
+    it('switch de destinatário vem desligado com o texto de privacidade', () => {
+      issuer = mk({});
+      renderIt();
+      const sw = screen.getByRole('switch', { name: /Enviar o paciente como destinatário quando ele não for quem pagou/ });
+      expect(sw).toHaveAttribute('aria-checked', 'false');
+      expect(screen.getByText('Só ligue se o contador orientar. O CPF do paciente (ex.: filho menor) passa a aparecer na nota.')).toBeInTheDocument();
+    });
+
+    it('test_ok: alterar alíquota aproximada ou destinatário exige nova nota de teste; data de corte não', () => {
+      issuer = mk({ status: 'test_ok', cert_valid_until: '2099-01-01T00:00:00Z' });
+      renderIt();
+      fireEvent.change(screen.getByLabelText('Emitir pelo sistema a partir de'), { target: { value: '2099-01-01' } });
+      expect(screen.queryByText(/nova nota de teste/i)).toBeNull();
+      fireEvent.click(screen.getByRole('switch'));
+      expect(screen.getByText('Isso exigirá nova nota de teste.')).toBeInTheDocument();
+    });
+
+    it('test_ok: alterar a alíquota aproximada exige nova nota de teste', () => {
+      issuer = mk({ status: 'test_ok', cert_valid_until: '2099-01-01T00:00:00Z' });
+      renderIt();
+      fireEvent.change(screen.getByLabelText('Alíquota aproximada do Simples (%)'), { target: { value: '5' } });
+      expect(screen.getByText('Isso exigirá nova nota de teste.')).toBeInTheDocument();
+    });
+
+    it('data de corte: ajuda com o alerta de pagamentos antigos', () => {
+      issuer = mk({});
+      renderIt();
+      expect(screen.getByText(/Nunca uma data no passado: pagamentos antigos já marcados podem voltar como pendentes e gerar nota em dobro\./)).toBeInTheDocument();
+      expect(screen.getByText(/Use a data em que a clínica começa a emitir pelo sistema \(o dia da virada ou depois\)\./)).toBeInTheDocument();
+      expect(screen.getByText('Pagamentos anteriores ficam como emitidos fora do sistema')).toBeInTheDocument();
+    });
+
+    it('data de corte no passado sem data anterior bloqueia salvar; hoje e futuro passam', async () => {
+      issuer = mk({ app_emission_start_date: null });
+      renderIt();
+      await screen.findByText('São Paulo');
+      const input = screen.getByLabelText('Emitir pelo sistema a partir de');
+      fireEvent.change(input, { target: { value: '2020-01-01' } });
+      expect(saveBtn()).toBeDisabled();
+      expect(screen.getByRole('alert')).toHaveTextContent(/anterior a hoje/i);
+      fireEvent.change(input, { target: { value: today() } });
+      expect(saveBtn()).not.toBeDisabled();
+      fireEvent.change(input, { target: { value: '2099-01-01' } });
+      expect(saveBtn()).not.toBeDisabled();
+    });
+
+    it('data de corte já salva (mesmo no passado) pode ser mantida', async () => {
+      issuer = mk({ app_emission_start_date: '2026-11-01' });
+      renderIt();
+      await screen.findByText('São Paulo');
+      expect(screen.getByLabelText('Emitir pelo sistema a partir de')).toHaveValue('2026-11-01');
+      expect(saveBtn()).not.toBeDisabled();
+    });
+
+    it('chave de produção desligada: aviso fixo e nenhum botão de liberar produção', () => {
+      issuer = mk({ status: 'test_ok', cert_valid_until: '2099-01-01T00:00:00Z' });
+      renderIt();
+      expect(screen.getByText('Emissão com validade fiscal ainda bloqueada')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /liberar|produção/i })).toBeNull();
+    });
+  });
+
+  describe('notas de teste: resultado normalizado (R8)', () => {
+    const fillAndEmit = async () => {
+      issuer = mk({ status: 'verified', cert_valid_until: '2099-01-01T00:00:00Z' });
+      renderIt();
+      fireEvent.change(screen.getByLabelText('CPF do tomador'), { target: { value: '52998224725' } });
+      fireEvent.change(screen.getByLabelText('Nome do tomador'), { target: { value: 'Equipe' } });
+      fireEvent.click(screen.getByRole('button', { name: /emitir nota de teste/i }));
+      return screen.findByRole('status');
+    };
+
+    it('nota de teste na fila mostra mensagem da fila, nunca "emitida"', async () => {
+      emitFn.mockResolvedValue({ document_id: 'd1', status: 'queued', outcome: 'queued' });
+      const msg = await fillAndEmit();
+      expect(msg).toHaveTextContent(/Nota na fila/);
+      expect(msg.textContent).not.toMatch(/emitida/i);
+    });
+
+    it('nota de teste pending_check mostra "Aguardando resposta do governo"', async () => {
+      emitFn.mockResolvedValue({ document_id: 'd1', status: 'pending_check', outcome: 'pending_check' });
+      const msg = await fillAndEmit();
+      expect(msg).toHaveTextContent('Aguardando resposta do governo');
+      expect(msg.textContent).not.toMatch(/emitida/i);
+    });
+
+    it('nota de teste issued mostra emitida', async () => {
+      emitFn.mockResolvedValue({ document_id: 'd1', status: 'issued', outcome: 'issued' });
+      expect(await fillAndEmit()).toHaveTextContent('Nota de teste emitida (sem validade fiscal).');
+    });
+
+    it('nota de teste processing não é "emitida"', async () => {
+      emitFn.mockResolvedValue({ document_id: 'd1', status: 'processing', outcome: 'processing' });
+      const msg = await fillAndEmit();
+      expect(msg.textContent).not.toMatch(/emitida/i);
+    });
+
+    it('cancelamento de teste não confirmado mostra "Cancelamento em verificação", nunca "cancelada"', async () => {
+      issuer = mk({ status: 'verified', cert_valid_until: '2099-01-01T00:00:00Z' });
+      notes = [{ id: 'n1', status: 'issued', dps_id: 'DPS1', access_key: 'k', created_at: '2026-12-01T10:00:00Z', rejection_code: null }];
+      cancelFn.mockResolvedValue({ status: 'unconfirmed', outcome: 'unconfirmed' });
+      renderIt();
+      fireEvent.click(screen.getByRole('button', { name: /^cancelar$/i }));
+      fireEvent.change(screen.getByLabelText(/Justificativa do cancelamento/), { target: { value: 'Teste de cancelamento do emissor' } });
+      fireEvent.click(screen.getByRole('button', { name: /confirmar cancelamento/i }));
+      const msg = await screen.findByRole('status');
+      expect(msg).toHaveTextContent('Cancelamento em verificação');
+      expect(msg.textContent).not.toMatch(/cancelada/i);
+    });
+
+    it('cancelamento confirmado mostra cancelada', async () => {
+      issuer = mk({ status: 'verified', cert_valid_until: '2099-01-01T00:00:00Z' });
+      notes = [{ id: 'n1', status: 'issued', dps_id: 'DPS1', access_key: 'k', created_at: '2026-12-01T10:00:00Z', rejection_code: null }];
+      cancelFn.mockResolvedValue({ status: 'canceled', outcome: 'canceled' });
+      renderIt();
+      fireEvent.click(screen.getByRole('button', { name: /^cancelar$/i }));
+      fireEvent.change(screen.getByLabelText(/Justificativa do cancelamento/), { target: { value: 'Teste de cancelamento do emissor' } });
+      fireEvent.click(screen.getByRole('button', { name: /confirmar cancelamento/i }));
+      expect(await screen.findByRole('status')).toHaveTextContent('Nota de teste cancelada.');
+    });
   });
 });

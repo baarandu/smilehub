@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { nextStepFor, statusLabel } from '@/components/nfse/nfseIssuerStatus';
+import { nextStepFor, statusLabel, productionLockMessage } from '@/components/nfse/nfseIssuerStatus';
 import { nfseErrorMessage } from '@/components/nfse/nfseErrorMessages';
 import type { NfseIssuer } from '@/types/nfseIssuer';
 
@@ -55,5 +55,14 @@ describe('nfseErrorMessage', () => {
   });
   it('código desconhecido cai em mensagem genérica', () => {
     expect(nfseErrorMessage({ code: 'xyz' })).toMatch(/Não foi possível/);
+  });
+});
+
+describe('productionLockMessage', () => {
+  it('chave desligada: aviso fixo', () => {
+    expect(productionLockMessage(false)).toBe('Emissão com validade fiscal ainda bloqueada');
+  });
+  it('chave ligada: sem aviso', () => {
+    expect(productionLockMessage(true)).toBeNull();
   });
 });

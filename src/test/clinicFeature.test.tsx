@@ -40,6 +40,7 @@ vi.mock('@/hooks/useNfseIssuer', () => {
     useSaveNfseIssuer: m, useUploadNfseCertificate: m, useVerifyNfseIssuer: m,
     useEmitNfseTest: m, useCancelNfseTest: m,
     useNfseTestNotes: () => ({ data: [] }),
+    useNfseProductionEnabled: () => ({ data: false }),
   };
 });
 vi.mock('@/services/incomeTaxService', () => ({
