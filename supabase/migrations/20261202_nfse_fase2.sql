@@ -305,8 +305,11 @@ CREATE TRIGGER nfse_issuers_status_lock
 -- ------------------------------------------------------------
 -- 5) nfse_reserve_dps — nova assinatura (+ p_competence) e retorno (+ created)
 --    Regras novas, nesta ordem, ANTES de incrementar a sequência:
+--      produção sem pagamento                 → NFSE_PAYMENT_REQUIRED
 --      produção com a chave desligada         → NFSE_PRODUCTION_LOCKED
 --      com pagamento: da clínica e receita
+--      categoria 'Crédito do Paciente'        → NFSE_PATIENT_CREDIT
+--      pagamento sem data                     → NFSE_PAYMENT_DATE_MISSING
 --      nota ativa no mesmo (pagamento, ambiente) → devolve a mesma, created=false
 --      pagamento com nota real (produção, issued/substituted) por pagamento
 --        OU por orçamento+dente — mesma regra de get_payments_without_nfse
@@ -361,6 +364,12 @@ BEGIN
     RAISE EXCEPTION 'nfse_reserve_dps: série deve ter de 1 a 5 dígitos';
   END IF;
 
+  -- produção exige pagamento: sem ele as regras de nota externa e de corte
+  -- não rodam. Nota de teste avulsa (teste, sem pagamento) continua valendo.
+  IF p_environment = 'production' AND p_financial_transaction_id IS NULL THEN
+    RAISE EXCEPTION 'NFSE_PAYMENT_REQUIRED: nota de produção exige o pagamento';
+  END IF;
+
   -- chave de produção: antes de qualquer outra regra de produção
   IF p_environment = 'production' AND NOT public.nfse_production_enabled() THEN
     RAISE EXCEPTION 'NFSE_PRODUCTION_LOCKED: emissão em produção desligada';
@@ -387,6 +396,16 @@ BEGIN
     END IF;
     IF v_ft.type IS DISTINCT FROM 'income' THEN
       RAISE EXCEPTION 'nfse_reserve_dps: pagamento não é receita';
+    END IF;
+    -- depósito de crédito do paciente: a nota sai no procedimento que consome
+    -- o crédito (mesma exclusão de get_payments_without_nfse); emitir aqui
+    -- daria nota em dobro
+    IF NOT (v_ft.category IS DISTINCT FROM 'Crédito do Paciente') THEN
+      RAISE EXCEPTION 'NFSE_PATIENT_CREDIT: depósito de crédito do paciente não recebe nota';
+    END IF;
+    -- sem data o corte não decide (comparação com NULL passaria)
+    IF v_ft.date IS NULL THEN
+      RAISE EXCEPTION 'NFSE_PAYMENT_DATE_MISSING: pagamento sem data';
     END IF;
 
     -- idempotente: a nota ativa deste pagamento neste ambiente

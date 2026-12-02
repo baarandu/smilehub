@@ -42,6 +42,8 @@ DECLARE
   v_ft_del_queued uuid;
   v_ft_del_ext uuid;
   v_ft_list uuid;
+  v_ft_credit uuid;
+  v_ft_nodate uuid;
   v_r1 record;
   v_r2 record;
   v_row record;
@@ -249,6 +251,9 @@ BEGIN
   INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id)
   VALUES (v_clinic, 'income', 'Tratamento', current_date, 10, 'CHECK FASE2 lista', v_patient)
   RETURNING id INTO v_ft_list;
+  INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id)
+  VALUES (v_clinic, 'income', 'Crédito do Paciente', current_date, 10, 'CHECK FASE2 crédito', v_patient)
+  RETURNING id INTO v_ft_credit;
 
   -- ----------------------------------------------------------
   -- reserve_idempotente
@@ -348,10 +353,38 @@ BEGIN
     RAISE EXCEPTION 'FALHA: reserva em despesa — esperado "não é receita", veio %', COALESCE(v_err, 'sucesso');
   END IF;
 
+  -- crédito do paciente: o depósito não recebe nota (mesma exclusão da lista "sem NFS-e")
+  v_err := NULL;
+  BEGIN
+    PERFORM public.nfse_reserve_dps(v_issuer, 'test', v_ft_credit, v_city, v_doc_type, v_doc, '1', current_date);
+  EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
+  END;
+  IF v_err IS NULL OR v_err NOT LIKE 'NFSE_PATIENT_CREDIT%' THEN
+    RAISE EXCEPTION 'FALHA credito: esperado NFSE_PATIENT_CREDIT, veio %', COALESCE(v_err, 'sucesso');
+  END IF;
+
+  -- pagamento sem data: o corte não pode decidir → recusa
+  IF (SELECT attnotnull FROM pg_attribute
+       WHERE attrelid = 'public.financial_transactions'::regclass AND attname = 'date') THEN
+    RAISE NOTICE 'AVISO: financial_transactions.date é NOT NULL; caso "pagamento sem data" impossível (PULADO)';
+  ELSE
+    INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id)
+    VALUES (v_clinic, 'income', 'Tratamento', NULL, 10, 'CHECK FASE2 sem data', v_patient)
+    RETURNING id INTO v_ft_nodate;
+    v_err := NULL;
+    BEGIN
+      PERFORM public.nfse_reserve_dps(v_issuer, 'test', v_ft_nodate, v_city, v_doc_type, v_doc, '1', current_date);
+    EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
+    END;
+    IF v_err IS NULL OR v_err NOT LIKE 'NFSE_PAYMENT_DATE_MISSING%' THEN
+      RAISE EXCEPTION 'FALHA sem data: esperado NFSE_PAYMENT_DATE_MISSING, veio %', COALESCE(v_err, 'sucesso');
+    END IF;
+  END IF;
+
   SELECT last_number INTO v_seq_after FROM public.nfse_dps_sequences
   WHERE document_type = v_doc_type AND document = v_doc AND environment = 'test' AND series = '00001';
   IF v_seq_after <> v_seq_before THEN
-    RAISE EXCEPTION 'FALHA corte: reservas recusadas consumiram número (% → %)', v_seq_before, v_seq_after;
+    RAISE EXCEPTION 'FALHA corte/crédito/sem data: reservas recusadas consumiram número (% → %)', v_seq_before, v_seq_after;
   END IF;
 
   -- ----------------------------------------------------------
@@ -368,6 +401,15 @@ BEGIN
   IF v_err IS NULL OR v_err NOT LIKE 'NFSE_PRODUCTION_LOCKED%' THEN
     RAISE EXCEPTION 'FALHA producao_travada: reserva em produção — esperado NFSE_PRODUCTION_LOCKED, veio %',
       COALESCE(v_err, 'sucesso');
+  END IF;
+  -- produção sem pagamento: recusada (sem ele as regras de externa/corte não rodam)
+  v_err := NULL;
+  BEGIN
+    PERFORM public.nfse_reserve_dps(v_issuer, 'production', NULL, v_city, v_doc_type, v_doc, '1', current_date);
+  EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
+  END;
+  IF v_err IS NULL OR v_err NOT LIKE 'NFSE_PAYMENT_REQUIRED%' THEN
+    RAISE EXCEPTION 'FALHA producao_sem_pagamento: esperado NFSE_PAYMENT_REQUIRED, veio %', COALESCE(v_err, 'sucesso');
   END IF;
   SELECT COALESCE((SELECT last_number FROM public.nfse_dps_sequences
                    WHERE document_type = v_doc_type AND document = v_doc
@@ -391,6 +433,12 @@ BEGIN
   END IF;
   IF (SELECT status FROM public.nfse_issuers WHERE id = v_issuer) = 'production' THEN
     RAISE EXCEPTION 'FALHA producao_travada: emissor ficou em production';
+  END IF;
+
+  -- controle: nota de TESTE avulsa (sem pagamento) continua sendo reservada
+  SELECT * INTO v_r2 FROM public.nfse_reserve_dps(v_issuer, 'test', NULL, v_city, v_doc_type, v_doc, '1', NULL);
+  IF v_r2.created IS DISTINCT FROM true OR v_r2.document_id IS NULL THEN
+    RAISE EXCEPTION 'FALHA: nota de teste sem pagamento deixou de ser reservada';
   END IF;
 
   -- ----------------------------------------------------------
