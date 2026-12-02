@@ -54,8 +54,8 @@ vi.mock('@/services/clinicContext', () => ({
 
 import { nfseDocumentsService } from '@/services/nfseDocuments';
 import {
-  creditItemCheckbox, creditItemMark, isCreditOnlyPayment, isPaidWithCreditOnly, itemMarkMode, markStateForPayment,
-  paymentCheckbox, paymentsForTooth, unmarkTarget, type MarkablePayment,
+  creditItemCheckbox, creditItemMark, isCreditOnlyPayment, isPaidWithCreditOnly, itemHasNoIncome, itemMarkMode,
+  markStateForPayment, noIncomeAttachState, paymentCheckbox, paymentsForTooth, unmarkTarget, type MarkablePayment,
 } from '@/components/patients/nfseMarkRows';
 import type { NfseDocument } from '@/types/nfseDocument';
 
@@ -369,5 +369,68 @@ describe('item pago 100% com crédito (R13)', () => {
 
     // marcar uma nova continua impossível: sem marcação não há checkbox
     expect(creditItemCheckbox(undefined)).toMatchObject({ show: false, checked: false });
+  });
+});
+
+// R14 + extensão (decisão do usuário, 02/12/2026): item SEM receita — pago 100%
+// com crédito ou com desconto total — não recebe nota: sem checkbox nem
+// "Anexar nota fiscal" novos. Anexo/marcação que já existem ficam visíveis
+// como registro antigo e removíveis.
+describe('item sem receita (crédito ou desconto total)', () => {
+  beforeEach(() => {
+    queries.length = 0;
+    for (const k of Object.keys(responses)) delete responses[k];
+    delete overrides.single;
+    overrides.maybeSingle = {};
+  });
+
+  const creditTooth = { paymentMethod: 'credit_balance', financialBreakdown: { grossAmount: 0, creditUsed: 500 } };
+  const discountTooth = { paymentMethod: 'cash', financialBreakdown: { grossAmount: 0, discountAmount: 500, creditUsed: 0 } };
+  const attached = (extra: Partial<NfseDocument> = {}) =>
+    doc({ id: 'up', issued_externally: false, issuer_id: null, invoice_number: '123', ...extra });
+
+  it('itemHasNoIncome: crédito total ou parte em dinheiro <= 0', () => {
+    expect(itemHasNoIncome(creditTooth)).toBe(true);
+    expect(itemHasNoIncome(discountTooth)).toBe(true);
+    expect(itemHasNoIncome({ paymentMethod: 'pix', financialBreakdown: { grossAmount: 0.004 } })).toBe(true);
+    expect(itemHasNoIncome({ paymentMethod: 'pix', financialBreakdown: { grossAmount: 300, creditUsed: 200 } })).toBe(false);
+    // registro antigo sem breakdown: não dá para afirmar que não houve receita
+    expect(itemHasNoIncome({ paymentMethod: 'pix' })).toBe(false);
+  });
+
+  it('item 100% crédito sem anexo → sem botão Anexar', () => {
+    expect(itemHasNoIncome(creditTooth)).toBe(true);
+    expect(noIncomeAttachState([], BUDGET, 0)).toEqual({ showAttachButton: false, attachment: undefined, removable: false });
+    // marcação externa não é anexo
+    expect(noIncomeAttachState([doc({ id: 'mk' })], BUDGET, 0).attachment).toBeUndefined();
+  });
+
+  it('item 100% crédito com anexo antigo → anexo visível e removível', async () => {
+    const up = attached();
+    const st = noIncomeAttachState([up], BUDGET, 0);
+    expect(st).toEqual({ showAttachButton: false, attachment: up, removable: true });
+    // remover usa o caminho de sempre (só nota manual, issuer_id IS NULL)
+    overrides.single = { nfse_documents: { data: { xml_url: null, pdf_url: null }, error: null } };
+    responses.nfse_documents = [{ id: 'up' }];
+    await nfseDocumentsService.delete(st.attachment!.id);
+    const del = writes('delete')[0];
+    expect(eqArgs(del)).toContainEqual(['id', 'up']);
+    expect(del.calls).toContainEqual({ method: 'is', args: ['issuer_id', null] });
+    // depois de removido: nada aparece e continua sem botão Anexar
+    expect(noIncomeAttachState([], BUDGET, 0)).toMatchObject({ showAttachButton: false, attachment: undefined });
+    // nota do app (issuer_id): visível, mas não removível por aqui
+    expect(noIncomeAttachState([attached({ issuer_id: 'i' })], BUDGET, 0)).toMatchObject({ removable: false });
+    expect(noIncomeAttachState([attached({ issuer_id: 'i' })], BUDGET, 0).attachment).toBeDefined();
+  });
+
+  it('item 100% desconto → sem checkbox nem Anexar', () => {
+    expect(itemHasNoIncome(discountTooth)).toBe(true);
+    expect(creditItemCheckbox(creditItemMark([], BUDGET, 0)).show).toBe(false);
+    expect(noIncomeAttachState([], BUDGET, 0).showAttachButton).toBe(false);
+    // linha de receita do dente (legado) também não aceita marcação nova
+    expect(isCreditOnlyPayment(payment('tx-1', '2026-11-10'), discountTooth)).toBe(true);
+    // marcação antiga no item de desconto total continua visível e desmarcável
+    expect(creditItemCheckbox(creditItemMark([doc({ id: 'old' })], BUDGET, 0)))
+      .toMatchObject({ show: true, checked: true, disabled: false });
   });
 });

@@ -12,7 +12,7 @@ import { formatMoney, getToothDisplayName, formatDisplayDate, calculateBudgetSta
 import type { BudgetWithItems } from '@/types/database';
 import { PaymentMethodDialog, type PayerData } from './PaymentMethodDialog';
 import { financialService } from '@/services/financial';
-import { cashAmount, createsIncome, paidItemMethod } from './paymentAmounts';
+import { cashAmount, createsIncome, paidToothEntry } from './paymentAmounts';
 import { getPatientById } from '@/services/patients';
 import { incomeTaxService } from '@/services/incomeTaxService';
 import type { PJSource } from '@/types/incomeTax';
@@ -20,10 +20,11 @@ import { usePatientReceivables, useConfirmReceivable, useCancelReceivable } from
 import { receivablesService } from '@/services/receivables';
 import { ConfirmReceivableDialog } from './ConfirmReceivableDialog';
 import type { PaymentReceivable } from '@/types/receivables';
-import { useNfseByPatient, useMarkExternalNfse, useMarkExternalToothNfse, useUnmarkExternalNfse, usePatientMarkablePayments } from '@/hooks/useNfseDocuments';
+import { useNfseByPatient, useMarkExternalNfse, useMarkExternalToothNfse, useUnmarkExternalNfse, usePatientMarkablePayments, useDeleteNfse } from '@/hooks/useNfseDocuments';
+import { useConfirmDialog } from '@/hooks/useConfirmDialog';
 import {
-  creditItemCheckbox, creditItemMark, isCreditOnlyPayment, isPaidWithCreditOnly, itemMarkMode, markStateForPayment,
-  paymentCheckbox, paymentsForTooth, unmarkTarget, type MarkablePayment,
+  creditItemCheckbox, creditItemMark, isCreditOnlyPayment, itemHasNoIncome, itemMarkMode, markStateForPayment,
+  noIncomeAttachState, paymentCheckbox, paymentsForTooth, unmarkTarget, type MarkablePayment,
 } from './nfseMarkRows';
 import { PATIENT_CREDIT_CATEGORY } from '@/services/nfseDocuments';
 import { NfseUploadDialog } from '@/components/nfse/NfseUploadDialog';
@@ -97,6 +98,8 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
   const markExternalNfse = useMarkExternalNfse();
   const markExternalToothNfse = useMarkExternalToothNfse();
   const unmarkExternalNfse = useUnmarkExternalNfse();
+  const deleteNfse = useDeleteNfse();
+  const { confirm, ConfirmDialog } = useConfirmDialog();
   const [nfseTarget, setNfseTarget] = useState<ItemToPay | null>(null);
   const [togglingNfseKey, setTogglingNfseKey] = useState<string | null>(null);
   // togglingNfseKey só bloqueia após o re-render; um duplo clique/toggle rápido
@@ -422,14 +425,15 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
       } // End of incomeCreated
 
       // Update item status
-      teeth[selectedItem.toothIndex] = {
-        ...teeth[selectedItem.toothIndex],
-        status: 'paid',
-        paymentMethod: paidItemMethod(method, creditUsed, totalAmount) as any,
-        paymentInstallments: installments, // Keep original installments for record
+      // (com ou sem receita: crédito/desconto total continuam "pago" no orçamento)
+      teeth[selectedItem.toothIndex] = paidToothEntry(teeth[selectedItem.toothIndex], {
+        method,
+        installments,
+        creditUsed,
+        cash: totalAmount,
         paymentDate: effectivePaymentDate,
-        financialBreakdown: { ...breakdown, creditUsed } // Save breakdown and credit used in notes for history
-      };
+        breakdown,
+      }) as ToothEntry;
 
       // Check overall status
       const newBudgetStatus = calculateBudgetStatus(teeth);
@@ -532,13 +536,27 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
       }
     });
 
-  // R13: item pago 100% com crédito não aceita marcação nova; a que já existe
-  // aparece como "registro antigo" e só pode ser desmarcada.
+  // R13/R14: item sem receita (crédito ou desconto total) não aceita marcação nem
+  // anexo novos; o que já existe aparece como "registro antigo" e só pode ser removido.
   const handleUnmarkCreditItemNfse = (item: ItemToPay, mark: NonNullable<ReturnType<typeof creditItemMark>>) =>
     runNfseToggle(`${item.budgetId}-${item.toothIndex}`, async () => {
       await unmarkExternalNfse.mutateAsync(unmarkTarget(mark));
       toast({ title: 'Marcação removida' });
     });
+
+  const handleRemoveNoIncomeAttachment = async (item: ItemToPay, docId: string) => {
+    const ok = await confirm({
+      title: 'Remover nota anexada?',
+      description: 'Este item foi pago sem receita (crédito ou desconto total) e não recebe nota. A nota anexada e seus arquivos serão removidos.',
+      confirmLabel: 'Remover',
+      variant: 'destructive',
+    });
+    if (!ok) return;
+    await runNfseToggle(`${item.budgetId}-${item.toothIndex}`, async () => {
+      await deleteNfse.mutateAsync(docId);
+      toast({ title: 'Nota anexada removida' });
+    });
+  };
 
   const renderPaymentNfseRow = (payment: MarkablePayment, item?: ItemToPay) => {
     const state = markStateForPayment(payment, nfseDocs, emissionCutoff);
@@ -919,24 +937,43 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
                               </Button>
                             );
 
+                            // R14: item sem receita → nada novo; anexo antigo visível e removível
+                            const noIncome = itemHasNoIncome(item.tooth);
+                            const noIncomeAttach = noIncome
+                              ? noIncomeAttachState(nfseDocs, item.budgetId, item.toothIndex)
+                              : null;
+                            const noIncomeAttachment = (showBadge: boolean) =>
+                              noIncomeAttach?.attachment ? (
+                                <div className="flex items-center gap-2">
+                                  {showBadge && (
+                                    <NfseStatusBadge
+                                      status={noIncomeAttach.attachment.status}
+                                      invoiceNumber={noIncomeAttach.attachment.invoice_number}
+                                    />
+                                  )}
+                                  {noIncomeAttach.removable && (
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      className="h-6 text-[10px] px-2 text-slate-500"
+                                      disabled={togglingNfseKey === itemKey}
+                                      onClick={() => handleRemoveNoIncomeAttachment(item, noIncomeAttach.attachment!.id)}
+                                    >
+                                      Remover nota anexada (registro antigo)
+                                    </Button>
+                                  )}
+                                </div>
+                              ) : null;
+
                             // Receitas antigas sem tooth_index: checkbox por item, como antes.
                             if (itemMarkMode(markablePayments, item.budgetId, item.toothIndex) === 'per-item') {
-                              const fullNfse = findFullNfseForItem(item);
-                              if (fullNfse) {
-                                return (
-                                  <NfseStatusBadge
-                                    status={fullNfse.status}
-                                    invoiceNumber={fullNfse.invoice_number}
-                                  />
-                                );
-                              }
-                              // R13: pago 100% com crédito → sem checkbox, salvo marcação já existente
-                              if (isPaidWithCreditOnly(item.tooth)) {
+                              // R13/R14: sem receita → sem checkbox nem Anexar, salvo o que já existe
+                              if (noIncome) {
                                 const mark = creditItemMark(nfseDocs, item.budgetId, item.toothIndex);
                                 const box = creditItemCheckbox(mark);
                                 return (
                                   <>
-                                    {attachButton}
+                                    {noIncomeAttachment(true)}
                                     {mark && box.show && (
                                       <div className="flex items-center gap-2">
                                         <Checkbox
@@ -956,6 +993,15 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
                                       </div>
                                     )}
                                   </>
+                                );
+                              }
+                              const fullNfse = findFullNfseForItem(item);
+                              if (fullNfse) {
+                                return (
+                                  <NfseStatusBadge
+                                    status={fullNfse.status}
+                                    invoiceNumber={fullNfse.invoice_number}
+                                  />
                                 );
                               }
                               return (
@@ -985,9 +1031,14 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
                             const legacyCoversSome = toothPayments.some(
                               (p) => markStateForPayment(p, nfseDocs, emissionCutoff).kind === 'legacy',
                             );
+                            // nota anexada já aparece na linha do pagamento que ela cobre
+                            const attachmentShownInRows = !!noIncomeAttach?.attachment && toothPayments.some((p) => {
+                              const st = markStateForPayment(p, nfseDocs, emissionCutoff);
+                              return st.kind === 'note' && st.doc.id === noIncomeAttach.attachment!.id;
+                            });
                             return (
                               <>
-                                {attachButton}
+                                {noIncome ? noIncomeAttachment(!attachmentShownInRows) : attachButton}
                                 {toothPayments.map((payment) => renderPaymentNfseRow(payment, item))}
                                 {legacyExternal && legacyCoversSome && (
                                   <Button
@@ -1090,6 +1141,8 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
           }}
         />
       )}
+
+      {ConfirmDialog}
 
       {nfseTarget && (
         <NfseUploadDialog

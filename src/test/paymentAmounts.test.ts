@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { cashAmount, createsIncome, paidItemMethod } from '@/components/patients/paymentAmounts';
+import { cashAmount, createsIncome, paidItemMethod, paidToothEntry } from '@/components/patients/paymentAmounts';
 
 // Task 7c (NFS-e): a nota do crédito do paciente sai no depósito. No pagamento
 // do procedimento só a parte em dinheiro vira receita (e nota); pagamento só
@@ -39,5 +39,37 @@ describe('paymentAmounts', () => {
     expect(paidItemMethod('credit', 0, 500)).toBe('credit');
     // 100% de desconto, sem crédito: não é "pago com crédito"
     expect(paidItemMethod('cash', 0, 0)).toBe('cash');
+  });
+});
+
+// Sem receita no financeiro, o atendimento continua registrado no orçamento:
+// item pago, com data, forma de pagamento e breakdown.
+describe('item pago sem receita continua pago no orçamento', () => {
+  const tooth = { tooth: '11', treatments: ['Canal'], status: 'approved', value: 500 };
+
+  it("item 100% desconto continua 'pago' no orçamento com data", () => {
+    const breakdown = { grossAmount: 0, discountAmount: 500 };
+    const cash = cashAmount(500, 500, 0);
+    expect(createsIncome('credit_balance', cash)).toBe(false);
+    const entry = paidToothEntry(tooth, {
+      method: 'credit_balance', installments: 1, creditUsed: 0, cash, paymentDate: '2026-12-02', breakdown,
+    });
+    expect(entry).toMatchObject({
+      tooth: '11', treatments: ['Canal'], value: 500,
+      status: 'paid', paymentDate: '2026-12-02', paymentInstallments: 1,
+      financialBreakdown: { grossAmount: 0, discountAmount: 500, creditUsed: 0 },
+    });
+  });
+
+  it('item 100% crédito (método PIX) continua pago, com data e crédito usado', () => {
+    const cash = cashAmount(500, 0, 500);
+    expect(createsIncome('pix', cash)).toBe(false);
+    const entry = paidToothEntry(tooth, {
+      method: 'pix', installments: 1, creditUsed: 500, cash, paymentDate: '2026-12-01', breakdown: { grossAmount: 0 },
+    });
+    expect(entry).toMatchObject({
+      status: 'paid', paymentMethod: 'credit_balance', paymentDate: '2026-12-01',
+      financialBreakdown: { grossAmount: 0, creditUsed: 500 },
+    });
   });
 });

@@ -100,9 +100,22 @@ export function isPaidWithCreditOnly(tooth: { paymentMethod?: string | null }): 
   return tooth.paymentMethod === 'credit_balance';
 }
 
-/** Linha de pagamento que não aceita marcação nova: receita de valor <= 0 (legado do 100% crédito) ou item pago com crédito. */
-export function isCreditOnlyPayment(payment: Pick<MarkablePayment, 'amount'>, tooth?: { paymentMethod?: string | null }): boolean {
-  return !(Number(payment.amount) > 0) || (!!tooth && isPaidWithCreditOnly(tooth));
+type PaidTooth = { paymentMethod?: string | null; financialBreakdown?: unknown };
+
+/**
+ * Item pago SEM receita no financeiro (extensão da R13, 02/12/2026): pago 100%
+ * com crédito ou com a parte em dinheiro <= 0 (ex.: desconto total). Não entrou
+ * dinheiro → não há nota. Sem breakdown (registro antigo) não dá para afirmar → false.
+ */
+export function itemHasNoIncome(tooth: PaidTooth): boolean {
+  if (isPaidWithCreditOnly(tooth)) return true;
+  const gross = (tooth.financialBreakdown as { grossAmount?: unknown } | null | undefined)?.grossAmount;
+  return typeof gross === 'number' && Math.round(gross * 100) <= 0;
+}
+
+/** Linha de pagamento que não aceita marcação nova: receita de valor <= 0 (legado do 100% crédito) ou item sem receita. */
+export function isCreditOnlyPayment(payment: Pick<MarkablePayment, 'amount'>, tooth?: PaidTooth): boolean {
+  return !(Number(payment.amount) > 0) || (!!tooth && itemHasNoIncome(tooth));
 }
 
 /** Marcação "emitida fora do sistema" já existente no dente (antiga ou por pagamento). */
@@ -125,4 +138,20 @@ export function unmarkTarget(
 ): { financialTransactionId: string } | { budgetId: string; toothIndex: number } {
   if (mark.financial_transaction_id) return { financialTransactionId: mark.financial_transaction_id };
   return { budgetId: mark.budget_id as string, toothIndex: mark.tooth_index as number };
+}
+
+/**
+ * R14: item sem receita não recebe anexo novo ("Anexar nota fiscal" some). Nota
+ * anexada que já existe no dente continua visível; a manual (sem issuer_id)
+ * pode ser removida dali. A nota desse dinheiro é a do depósito do crédito.
+ */
+export function noIncomeAttachState<D extends Doc>(
+  docs: D[],
+  budgetId: string,
+  toothIndex: number,
+): { showAttachButton: false; attachment: D | undefined; removable: boolean } {
+  const attachment = docs.find(
+    (d) => d.budget_id === budgetId && d.tooth_index === toothIndex && !d.issued_externally && isExistingNote(d),
+  );
+  return { showAttachButton: false, attachment, removable: !!attachment && !attachment.issuer_id };
 }

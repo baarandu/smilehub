@@ -33,3 +33,35 @@ export function paidItemMethod(method: string, creditUsed: number, cash: number)
   if (creditUsed > 0 && (method === 'credit_balance' || !hasCash(cash))) return 'credit_balance';
   return method;
 }
+
+/**
+ * Item do orçamento depois do pagamento. Vale com ou sem receita no financeiro
+ * (crédito total, desconto total): o atendimento continua registrado como pago,
+ * com data, forma de pagamento e breakdown.
+ */
+export function paidToothEntry<T extends object>(
+  tooth: T,
+  p: {
+    method: string;
+    installments: number;
+    creditUsed: number;
+    cash: number;
+    paymentDate: string;
+    breakdown?: Record<string, unknown> | null;
+  },
+): T & {
+  status: 'paid';
+  paymentMethod: string;
+  paymentInstallments: number;
+  paymentDate: string;
+  financialBreakdown: Record<string, unknown>;
+} {
+  return {
+    ...tooth,
+    status: 'paid',
+    paymentMethod: paidItemMethod(p.method, p.creditUsed, p.cash),
+    paymentInstallments: p.installments, // Keep original installments for record
+    paymentDate: p.paymentDate,
+    financialBreakdown: { ...p.breakdown, creditUsed: p.creditUsed }, // breakdown e crédito usado, para o histórico
+  };
+}
