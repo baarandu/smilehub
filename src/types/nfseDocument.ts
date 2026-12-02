@@ -81,6 +81,28 @@ export interface MarkExternalNfseInput {
   dentist_id?: string | null;  // vazio → dentista do pagamento, depois o responsável do orçamento
 }
 
+/** Marcação por item (orçamento + dente, sem pagamento), só para item sem receita com tooth_index. */
+export interface MarkExternalToothInput {
+  patient_id: string;
+  budget_id: string;
+  tooth_index: number;
+  service_value: number;
+  issue_date: string;
+  service_description?: string;
+  dentist_id?: string | null;
+}
+
+/** Receita do paciente que pode ser marcada como "nota emitida fora do sistema" (um checkbox por linha). */
+export interface MarkablePayment {
+  id: string;
+  date: string;
+  amount: number;
+  description: string | null;
+  category: string | null;
+  related_entity_id: string | null;
+  tooth_index: number | null;
+}
+
 export interface PaymentWithoutNfse {
   transaction_id: string;
   transaction_date: string;

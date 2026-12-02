@@ -20,10 +20,9 @@ import { usePatientReceivables, useConfirmReceivable, useCancelReceivable } from
 import { receivablesService } from '@/services/receivables';
 import { ConfirmReceivableDialog } from './ConfirmReceivableDialog';
 import type { PaymentReceivable } from '@/types/receivables';
-import { useNfseByPatient, useMarkExternalNfse, useUnmarkExternalNfse, usePatientMarkablePayments } from '@/hooks/useNfseDocuments';
-import { markStateForPayment, paymentsForTooth, type MarkablePayment, type MarkState } from './nfseMarkRows';
+import { useNfseByPatient, useMarkExternalNfse, useMarkExternalToothNfse, useUnmarkExternalNfse, usePatientMarkablePayments } from '@/hooks/useNfseDocuments';
+import { itemMarkMode, markStateForPayment, paymentCheckbox, paymentsForTooth, type MarkablePayment } from './nfseMarkRows';
 import { PATIENT_CREDIT_CATEGORY } from '@/services/nfseDocuments';
-import type { NfseDocument } from '@/types/nfseDocument';
 import { NfseUploadDialog } from '@/components/nfse/NfseUploadDialog';
 import { NfseStatusBadge } from '@/components/nfse/NfseStatusBadge';
 import { usePatientCredits } from '@/hooks/usePatientCredits';
@@ -86,11 +85,14 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
   const [confirmingReceivable, setConfirmingReceivable] = useState<PaymentReceivable | null>(null);
 
   // NFS-e do paciente. Marcação "emitida fora do sistema" é por pagamento (Task 7b);
-  // as antigas (só orçamento+dente) valem para todas as parcelas do dente.
+  // as antigas (só orçamento+dente) cobrem as parcelas do dente anteriores ao corte (R12).
   const { data: nfseDocs = [] } = useNfseByPatient(patientId);
-  const { data: markablePayments = [] } = usePatientMarkablePayments(patientId);
+  const { data: markable } = usePatientMarkablePayments(patientId);
+  const markablePayments = markable?.payments ?? [];
+  const emissionCutoff = markable?.cutoff ?? null;
   const creditDeposits = markablePayments.filter((p) => p.category === PATIENT_CREDIT_CATEGORY);
   const markExternalNfse = useMarkExternalNfse();
+  const markExternalToothNfse = useMarkExternalToothNfse();
   const unmarkExternalNfse = useUnmarkExternalNfse();
   const [nfseTarget, setNfseTarget] = useState<ItemToPay | null>(null);
   const [togglingNfseKey, setTogglingNfseKey] = useState<string | null>(null);
@@ -99,18 +101,17 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
   // forma síncrona, como em submittingRef (handleConfirmPayment).
   const togglingNfseKeysRef = useRef<Set<string>>(new Set());
 
-  // Nota anexada antiga do dente (sem pagamento): cobre o dente inteiro, como antes.
+  // Item sem receita com tooth_index (checkbox por item, como antes): nota anexada do dente.
   const findFullNfseForItem = (item: ItemToPay) =>
     nfseDocs.find(
       (n) =>
         n.budget_id === item.budgetId &&
         n.tooth_index === item.toothIndex &&
-        !n.financial_transaction_id &&
         isExistingNote(n) &&
         !n.issued_externally,
     );
 
-  // Marcação antiga do dente, para dente sem receita listada (ainda desmarcável).
+  // Marcação antiga do dente (sem pagamento): desmarcável pelo caminho de antes.
   const findLegacyExternalForItem = (item: ItemToPay) =>
     nfseDocs.find(
       (n) =>
@@ -479,23 +480,8 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
   };
 
   // Um checkbox por pagamento: marca/desmarca só aquele pagamento.
-  const handleTogglePaymentNfse = (
-    payment: MarkablePayment,
-    state: MarkState<NfseDocument>,
-    checked: boolean,
-    item?: ItemToPay,
-  ) => {
-    if (state.kind === 'legacy') {
-      // Registro antigo: só dá para desmarcar, e vale para o dente todo.
-      if (checked || state.doc.budget_id == null || state.doc.tooth_index == null) return;
-      const budgetId = state.doc.budget_id;
-      const toothIndex = state.doc.tooth_index;
-      return runNfseToggle(`${budgetId}-${toothIndex}`, async () => {
-        await unmarkExternalNfse.mutateAsync({ budgetId, toothIndex });
-        toast({ title: 'Marcação removida', description: 'Registro antigo: vale para todas as parcelas do item.' });
-      });
-    }
-    return runNfseToggle(payment.id, async () => {
+  const handleTogglePaymentNfse = (payment: MarkablePayment, checked: boolean, item?: ItemToPay) =>
+    runNfseToggle(payment.id, async () => {
       if (checked) {
         await markExternalNfse.mutateAsync({
           financial_transaction_id: payment.id,
@@ -515,18 +501,31 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
         toast({ title: 'Marcação removida' });
       }
     });
-  };
 
-  const handleUnmarkLegacyItem = (item: ItemToPay) =>
+  // Checkbox por item (orçamento + dente), como antes: item sem receita com tooth_index.
+  const handleToggleItemNfse = (item: ItemToPay, checked: boolean) =>
     runNfseToggle(`${item.budgetId}-${item.toothIndex}`, async () => {
-      await unmarkExternalNfse.mutateAsync({ budgetId: item.budgetId, toothIndex: item.toothIndex });
-      toast({ title: 'Marcação removida' });
+      if (checked) {
+        await markExternalToothNfse.mutateAsync({
+          patient_id: patientId,
+          budget_id: item.budgetId,
+          tooth_index: item.toothIndex,
+          service_value: getItemValue(item),
+          issue_date: normalizeIssueDate(item.tooth.paymentDate || item.budgetDate),
+          service_description: `${item.tooth.treatments.join(', ')} - ${getToothDisplayName(item.tooth.tooth)}`,
+          dentist_id: item.responsibleDentistId || item.budgetCreatedBy,
+        });
+        toast({ title: 'Nota fiscal marcada como emitida' });
+      } else {
+        await unmarkExternalNfse.mutateAsync({ budgetId: item.budgetId, toothIndex: item.toothIndex });
+        toast({ title: 'Marcação removida' });
+      }
     });
 
   const renderPaymentNfseRow = (payment: MarkablePayment, item?: ItemToPay) => {
-    const state = markStateForPayment(payment, nfseDocs);
+    const state = markStateForPayment(payment, nfseDocs, emissionCutoff);
+    const box = paymentCheckbox(state);
     const checkboxId = `nfse-issued-${payment.id}`;
-    const busyKey = state.kind === 'legacy' ? `${state.doc.budget_id}-${state.doc.tooth_index}` : payment.id;
     return (
       <div key={payment.id} className="flex items-center gap-2">
         <span className="text-[10px] text-slate-500 whitespace-nowrap">
@@ -538,12 +537,12 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
           <>
             <Checkbox
               id={checkboxId}
-              checked={state.kind !== 'unmarked'}
-              disabled={togglingNfseKey === busyKey}
-              onCheckedChange={(checked) => handleTogglePaymentNfse(payment, state, checked === true, item)}
+              checked={box.checked}
+              disabled={box.disabled || togglingNfseKey === payment.id}
+              onCheckedChange={(checked) => handleTogglePaymentNfse(payment, checked === true, item)}
             />
             <Label htmlFor={checkboxId} className="text-[10px] text-slate-500 font-normal cursor-pointer">
-              {state.kind === 'legacy' ? 'NF emitida (registro antigo)' : 'NF emitida'}
+              {box.label}
             </Label>
           </>
         )}
@@ -886,51 +885,73 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
                         {/* NFS-e: badge if attached, else upload + external issued checkbox */}
                         <div className="mt-1.5 space-y-1">
                           {(() => {
-                            const fullNfse = findFullNfseForItem(item);
-                            if (fullNfse) {
+                            const itemKey = `${item.budgetId}-${item.toothIndex}`;
+                            const itemCheckboxId = `nfse-issued-${itemKey}`;
+                            const legacyExternal = findLegacyExternalForItem(item);
+                            const attachButton = (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="h-6 text-[10px] px-2 text-slate-500 hover:text-emerald-700 hover:bg-emerald-50"
+                                onClick={() => setNfseTarget(item)}
+                              >
+                                <FilePlus2 className="w-3 h-3 mr-1" />
+                                Anexar nota fiscal
+                              </Button>
+                            );
+
+                            // Receitas antigas sem tooth_index: checkbox por item, como antes.
+                            if (itemMarkMode(markablePayments, item.budgetId, item.toothIndex) === 'per-item') {
+                              const fullNfse = findFullNfseForItem(item);
+                              if (fullNfse) {
+                                return (
+                                  <NfseStatusBadge
+                                    status={fullNfse.status}
+                                    invoiceNumber={fullNfse.invoice_number}
+                                  />
+                                );
+                              }
                               return (
-                                <NfseStatusBadge
-                                  status={fullNfse.status}
-                                  invoiceNumber={fullNfse.invoice_number}
-                                />
+                                <>
+                                  {attachButton}
+                                  <div className="flex items-center gap-2">
+                                    <Checkbox
+                                      id={itemCheckboxId}
+                                      checked={!!legacyExternal}
+                                      disabled={togglingNfseKey === itemKey}
+                                      onCheckedChange={(checked) => handleToggleItemNfse(item, checked === true)}
+                                    />
+                                    <Label
+                                      htmlFor={itemCheckboxId}
+                                      className="text-[10px] text-slate-500 font-normal cursor-pointer"
+                                    >
+                                      Nota fiscal emitida
+                                    </Label>
+                                  </div>
+                                </>
                               );
                             }
 
-                            // Um checkbox por pagamento (parcela). Pago só com crédito → sem receita, sem nota.
+                            // Um checkbox por pagamento (parcela). A marcação antiga do dente
+                            // cobre só as parcelas antes do corte (R12).
                             const toothPayments = paymentsForTooth(markablePayments, item.budgetId, item.toothIndex);
-                            const legacyExternal = toothPayments.length === 0 ? findLegacyExternalForItem(item) : undefined;
-                            const legacyKey = `${item.budgetId}-${item.toothIndex}`;
-                            const legacyCheckboxId = `nfse-issued-${legacyKey}`;
-
+                            const legacyCoversSome = toothPayments.some(
+                              (p) => markStateForPayment(p, nfseDocs, emissionCutoff).kind === 'legacy',
+                            );
                             return (
                               <>
-                                <Button
-                                  size="sm"
-                                  variant="ghost"
-                                  className="h-6 text-[10px] px-2 text-slate-500 hover:text-emerald-700 hover:bg-emerald-50"
-                                  onClick={() => setNfseTarget(item)}
-                                >
-                                  <FilePlus2 className="w-3 h-3 mr-1" />
-                                  Anexar nota fiscal
-                                </Button>
+                                {attachButton}
                                 {toothPayments.map((payment) => renderPaymentNfseRow(payment, item))}
-                                {legacyExternal && (
-                                  <div className="flex items-center gap-2">
-                                    <Checkbox
-                                      id={legacyCheckboxId}
-                                      checked
-                                      disabled={togglingNfseKey === legacyKey}
-                                      onCheckedChange={(checked) => {
-                                        if (checked !== true) handleUnmarkLegacyItem(item);
-                                      }}
-                                    />
-                                    <Label
-                                      htmlFor={legacyCheckboxId}
-                                      className="text-[10px] text-slate-500 font-normal cursor-pointer"
-                                    >
-                                      NF emitida (registro antigo)
-                                    </Label>
-                                  </div>
+                                {legacyExternal && legacyCoversSome && (
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    className="h-6 text-[10px] px-2 text-slate-500"
+                                    disabled={togglingNfseKey === itemKey}
+                                    onClick={() => handleToggleItemNfse(item, false)}
+                                  >
+                                    Desmarcar registro antigo
+                                  </Button>
                                 )}
                               </>
                             );

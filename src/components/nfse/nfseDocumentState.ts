@@ -60,3 +60,14 @@ export function isExistingNote(d: Pick<Doc, 'status'>): boolean {
 export function isCountedNote(d: Pick<Doc, 'status'>): boolean {
   return d.status === 'issued' || d.status === 'substituted' || d.status === 'canceled';
 }
+
+/**
+ * R12: nota antiga do dente (orçamento + dente, sem pagamento) cobre um
+ * pagamento só se ele é ANTERIOR ao corte do emissor; sem corte, cobre como
+ * antes. Mesma regra de get_payments_without_nfse / nfse_payment_blocks.
+ * Datas YYYY-MM-DD (comparação de texto = comparação de data).
+ */
+export function coveredByToothWide(paymentDate: string | null | undefined, cutoff: string | null | undefined): boolean {
+  if (!cutoff || !paymentDate) return true;
+  return paymentDate < cutoff;
+}

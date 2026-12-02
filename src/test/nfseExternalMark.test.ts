@@ -53,7 +53,9 @@ vi.mock('@/services/clinicContext', () => ({
 }));
 
 import { nfseDocumentsService } from '@/services/nfseDocuments';
-import { markStateForPayment, paymentsForTooth, type MarkablePayment } from '@/components/patients/nfseMarkRows';
+import {
+  itemMarkMode, markStateForPayment, paymentCheckbox, paymentsForTooth, type MarkablePayment,
+} from '@/components/patients/nfseMarkRows';
 import type { NfseDocument } from '@/types/nfseDocument';
 
 const BUDGET = '11111111-2222-3333-4444-555555555555';
@@ -80,12 +82,14 @@ function doc(extra: Partial<NfseDocument>): NfseDocument {
   } as NfseDocument;
 }
 
+const txRow = (date: string, tooth = 0) => ({ date, related_entity_id: BUDGET, tooth_index: tooth, dentist_id: 'dt' });
+
 describe('marcação externa por pagamento (service)', () => {
   beforeEach(() => {
     queries.length = 0;
     for (const k of Object.keys(responses)) delete responses[k];
     delete overrides.single;
-    delete overrides.maybeSingle;
+    overrides.maybeSingle = { financial_transactions: txRow('2026-11-10') };
   });
 
   it('marcar grava financial_transaction_id', async () => {
@@ -125,6 +129,61 @@ describe('marcação externa por pagamento (service)', () => {
     const [del] = writes('delete');
     expect(eqArgs(del)).toContainEqual(['budget_id', BUDGET]);
     expect(del.calls).toContainEqual({ method: 'is', args: ['financial_transaction_id', null] });
+  });
+
+  it('pagamento inexistente/de outra clínica → recusa sem gravar', async () => {
+    overrides.maybeSingle = {};
+    await expect(
+      nfseDocumentsService.markIssuedExternally({ ...baseMark, financial_transaction_id: 'tx-x' }),
+    ).rejects.toThrow('Pagamento não encontrado');
+    expect(writes('insert')).toHaveLength(0);
+  });
+
+  it('marcar parcela com marcação antiga no dente → recusa sem criar duplicata', async () => {
+    // sem corte: a marcação antiga cobre o dente inteiro (como antes)
+    responses.nfse_documents = [{ id: 'old', issued_externally: true, financial_transaction_id: null }];
+    await expect(
+      nfseDocumentsService.markIssuedExternally({ ...baseMark, financial_transaction_id: 'tx-2' }),
+    ).rejects.toThrow('Este dente já tem nota marcada (registro antigo).');
+    expect(writes('insert')).toHaveLength(0);
+  });
+
+  it('marcação antiga: parcela antes do corte recusa; depois do corte marca normalmente (R12)', async () => {
+    responses.nfse_documents = [{ id: 'old', issued_externally: true, financial_transaction_id: null }];
+    overrides.maybeSingle = {
+      financial_transactions: txRow('2026-11-30'),
+      nfse_issuers: { app_emission_start_date: '2026-12-01' },
+    };
+    await expect(
+      nfseDocumentsService.markIssuedExternally({ ...baseMark, financial_transaction_id: 'tx-1' }),
+    ).rejects.toThrow('registro antigo');
+    expect(writes('insert')).toHaveLength(0);
+
+    overrides.maybeSingle = {
+      financial_transactions: txRow('2027-01-10'),
+      nfse_issuers: { app_emission_start_date: '2026-12-01' },
+    };
+    await nfseDocumentsService.markIssuedExternally({ ...baseMark, financial_transaction_id: 'tx-3' });
+    expect(writes('insert')).toHaveLength(1);
+  });
+
+  it('marcação por pagamento de outra parcela não impede marcar esta', async () => {
+    responses.nfse_documents = [{ id: 'm1', issued_externally: true, financial_transaction_id: 'tx-1' }];
+    await nfseDocumentsService.markIssuedExternally({ ...baseMark, financial_transaction_id: 'tx-2' });
+    expect(writes('insert')).toHaveLength(1);
+  });
+
+  it('item pago sem receitas com tooth_index → checkbox por item (como antes)', async () => {
+    const legacyPay = payment('tx-old', '2026-03-10', { tooth_index: null });
+    expect(itemMarkMode([legacyPay], BUDGET, 0)).toBe('per-item');
+    expect(itemMarkMode([legacyPay, payment('tx-1', '2026-03-10')], BUDGET, 0)).toBe('per-payment');
+    await nfseDocumentsService.markToothIssuedExternally({
+      patient_id: 'p', budget_id: BUDGET, tooth_index: 0, issue_date: '2026-03-10', service_value: 100, dentist_id: 'd',
+    });
+    const payload = writes('insert')[0].calls.find((c) => c.method === 'insert')!.args[0] as Record<string, unknown>;
+    expect(payload).toMatchObject({ budget_id: BUDGET, tooth_index: 0, issued_externally: true });
+    expect(payload.financial_transaction_id).toBeUndefined();
+    expect(payload.invoice_number).toBe(`EXT-${BUDGET.replace(/-/g, '').slice(0, 8)}-0`);
   });
 
   it('segunda marcação no mesmo pagamento → mensagem do índice', async () => {
@@ -167,6 +226,38 @@ describe('checkbox por pagamento (linhas)', () => {
     const rows = paymentsForTooth([p1, p2, p3], BUDGET, 0);
     expect(rows.map((p) => markStateForPayment(p, docs).kind)).toEqual(['legacy', 'legacy', 'legacy']);
     expect(markStateForPayment(other, docs).kind).toBe('unmarked');
+  });
+
+  it('marcação antiga no dente → checkbox por pagamento desabilitado', () => {
+    const docs = [doc({ id: 'old', financial_transaction_id: null })];
+    for (const p of [p1, p2, p3]) {
+      const box = paymentCheckbox(markStateForPayment(p, docs));
+      expect(box).toMatchObject({ show: true, checked: true, disabled: true, label: 'NF emitida (registro antigo)' });
+    }
+    expect(paymentCheckbox(markStateForPayment(p1, [])).disabled).toBe(false);
+  });
+
+  it('marcação antiga: parcela depois do corte tem checkbox habilitado e aparece como pendente', () => {
+    const docs = [doc({ id: 'old', financial_transaction_id: null })];
+    const after = payment('tx-jan', '2027-01-10');
+    const state = markStateForPayment(after, docs, '2026-12-01');
+    expect(state.kind).toBe('unmarked');
+    expect(paymentCheckbox(state)).toMatchObject({ show: true, checked: false, disabled: false, label: 'NF emitida' });
+    // no dia do corte já vale só o vínculo por pagamento
+    expect(markStateForPayment(payment('tx-cut', '2026-12-01'), docs, '2026-12-01').kind).toBe('unmarked');
+  });
+
+  it("parcela antes do corte continua 'registro antigo'", () => {
+    const docs = [doc({ id: 'old', financial_transaction_id: null })];
+    const state = markStateForPayment(payment('tx-nov', '2026-11-30'), docs, '2026-12-01');
+    expect(state.kind).toBe('legacy');
+    expect(paymentCheckbox(state).label).toBe('NF emitida (registro antigo)');
+  });
+
+  it('nota anexada antiga do dente cobre parcelas antes do corte (como o SQL), não as depois', () => {
+    const docs = [doc({ id: 'up', issued_externally: false, financial_transaction_id: null })];
+    expect(markStateForPayment(payment('a', '2026-11-30'), docs, '2026-12-01').kind).toBe('note');
+    expect(markStateForPayment(payment('b', '2027-01-10'), docs, '2026-12-01').kind).toBe('unmarked');
   });
 
   it('nota do app ou anexada no pagamento → mostra a nota, sem checkbox', () => {

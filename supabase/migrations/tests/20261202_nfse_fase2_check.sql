@@ -215,7 +215,8 @@ BEGIN
   RETURNING id INTO v_ft_idem;
   INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id,
                                              related_entity_id, tooth_index)
-  VALUES (v_clinic, 'income', 'Tratamento', current_date, 10, 'CHECK FASE2 externa dente', v_patient,
+  -- R12 (Task 7b): vínculo amplo (orçamento+dente) só cobre pagamento antes do corte
+  VALUES (v_clinic, 'income', 'Tratamento', DATE '2019-06-01', 10, 'CHECK FASE2 externa dente', v_patient,
           v_budget, v_tooth)
   RETURNING id INTO v_ft_ext_tooth;
   INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id)

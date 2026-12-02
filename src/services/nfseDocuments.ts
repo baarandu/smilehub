@@ -1,8 +1,7 @@
 import { supabase } from '@/lib/supabase';
 import { getClinicContext } from './clinicContext';
 import { buildCsv } from '@/utils/csv';
-import { isCountedNote, isExistingNote } from '@/components/nfse/nfseDocumentState';
-import type { MarkablePayment } from '@/components/patients/nfseMarkRows';
+import { coveredByToothWide, isCountedNote, isExistingNote } from '@/components/nfse/nfseDocumentState';
 import {
   invokeNfse,
   normalizeCancel,
@@ -23,6 +22,8 @@ import type {
   NfseEmitInput,
   NfseCancelAppInput,
   NfsePreview,
+  MarkablePayment,
+  MarkExternalToothInput,
 } from '@/types/nfseDocument';
 
 const BUCKET = 'nfse-documents';
@@ -107,6 +108,23 @@ async function getEmissionCutoff(clinicId: string): Promise<string | null> {
   // falha fechada: sem saber o corte, nenhum depósito de crédito entra
   if (error) return null;
   return (data as { app_emission_start_date?: string | null } | null)?.app_emission_start_date ?? null;
+}
+
+/** Responsável do orçamento (notes.responsibleDentistId, senão created_by). */
+async function budgetDentist(clinicId: string, budgetId: string): Promise<string | null> {
+  const { data: budget } = await supabase
+    .from('budgets')
+    .select('created_by, notes')
+    .eq('clinic_id', clinicId)
+    .eq('id', budgetId)
+    .maybeSingle();
+  let responsibleDentistId: string | null = null;
+  try {
+    responsibleDentistId = JSON.parse((budget as any)?.notes || '{}')?.responsibleDentistId || null;
+  } catch {
+    responsibleDentistId = null;
+  }
+  return responsibleDentistId || budget?.created_by || null;
 }
 
 function isActiveIndexViolation(error: { code?: string; message?: string; details?: string }): boolean {
@@ -376,7 +394,8 @@ export const nfseDocumentsService = {
   /**
    * "Nota emitida fora do sistema" de UM pagamento (Task 7b): grava o
    * financial_transaction_id, então o índice "uma nota ativa por pagamento"
-   * também protege a marcação. budget_id/tooth_index vão junto quando houver.
+   * também protege a marcação. budget_id/tooth_index vão junto quando houver
+   * (no SQL a marcação com pagamento cobre só aquele pagamento).
    */
   async markIssuedExternally(input: MarkExternalNfseInput): Promise<NfseDocument> {
     if (!input.financial_transaction_id) {
@@ -384,8 +403,21 @@ export const nfseDocumentsService = {
     }
     const { clinicId, userId } = await getClinicContext();
     const txId = input.financial_transaction_id;
-    const budgetId = input.budget_id ?? null;
-    const toothIndex = input.tooth_index ?? null;
+
+    // Pagamento da própria clínica (falha fechada: sem ele não marca).
+    const { data: txRow, error: txError } = await supabase
+      .from('financial_transactions')
+      .select('id, date, related_entity_id, tooth_index, dentist_id')
+      .eq('clinic_id', clinicId)
+      .eq('id', txId)
+      .maybeSingle();
+    if (txError) throw txError;
+    const tx = txRow as unknown as {
+      date: string | null; related_entity_id: string | null; tooth_index: number | null; dentist_id: string | null;
+    } | null;
+    if (!tx) throw new Error('Pagamento não encontrado. Atualize a tela e tente novamente.');
+    const budgetId = input.budget_id ?? tx.related_entity_id ?? null;
+    const toothIndex = input.tooth_index ?? tx.tooth_index ?? null;
 
     const { data: existingExternal } = await nfseTable()
       .select('*')
@@ -394,6 +426,7 @@ export const nfseDocumentsService = {
       .eq('issued_externally', true)
       .eq('environment', PRODUCTION)
       .in('status', EXISTS_STATUSES)
+      .limit(1)
       .maybeSingle();
     if (existingExternal) return existingExternal as NfseDocument;
 
@@ -410,50 +443,32 @@ export const nfseDocumentsService = {
       throw new Error('Este pagamento já possui nota fiscal anexada.');
     }
 
-    // Nota anexada antiga do dente (sem pagamento) cobre todas as parcelas.
+    // Vínculo amplo (orçamento + dente): nota antiga do dente cobre o pagamento
+    // só se ele é anterior ao corte, ou se não há corte (R12, mesma regra do SQL).
     if (budgetId && toothIndex != null) {
-      const { data: legacyFull } = await nfseTable()
-        .select('id')
-        .eq('clinic_id', clinicId)
-        .eq('budget_id', budgetId)
-        .eq('tooth_index', toothIndex)
-        .is('financial_transaction_id', null)
-        .eq('issued_externally', false)
-        .eq('environment', PRODUCTION)
-        .in('status', EXISTS_STATUSES)
-        .limit(1)
-        .maybeSingle();
-      if (legacyFull) {
-        throw new Error('Este pagamento já possui nota fiscal anexada.');
+      const cutoff = await getEmissionCutoff(clinicId);
+      if (coveredByToothWide(tx.date, cutoff)) {
+        const { data: toothDocs, error: toothError } = await nfseTable()
+          .select('id, issued_externally, financial_transaction_id')
+          .eq('clinic_id', clinicId)
+          .eq('budget_id', budgetId)
+          .eq('tooth_index', toothIndex)
+          .eq('environment', PRODUCTION)
+          .in('status', EXISTS_STATUSES);
+        if (toothError) throw toothError; // falha fechada: sem saber, não cria duplicata
+        const covering = ((toothDocs || []) as Array<{ issued_externally: boolean; financial_transaction_id: string | null }>)
+          .filter((d) => !(d.issued_externally && d.financial_transaction_id));
+        if (covering.some((d) => d.issued_externally)) {
+          throw new Error('Este dente já tem nota marcada (registro antigo).');
+        }
+        if (covering.length > 0) {
+          throw new Error('Este pagamento já possui nota fiscal anexada.');
+        }
       }
     }
 
     // Dentista: o informado; senão o do pagamento; senão o responsável do orçamento.
-    let dentistId = input.dentist_id ?? null;
-    if (!dentistId) {
-      const { data: transaction } = await supabase
-        .from('financial_transactions')
-        .select('dentist_id')
-        .eq('clinic_id', clinicId)
-        .eq('id', txId)
-        .maybeSingle();
-      dentistId = (transaction as { dentist_id?: string | null } | null)?.dentist_id ?? null;
-    }
-    if (!dentistId && budgetId) {
-      const { data: budget } = await supabase
-        .from('budgets')
-        .select('created_by, notes')
-        .eq('clinic_id', clinicId)
-        .eq('id', budgetId)
-        .maybeSingle();
-      let responsibleDentistId: string | null = null;
-      try {
-        responsibleDentistId = JSON.parse((budget as any)?.notes || '{}')?.responsibleDentistId || null;
-      } catch {
-        responsibleDentistId = null;
-      }
-      dentistId = responsibleDentistId || budget?.created_by || null;
-    }
+    const dentistId = input.dentist_id ?? tx.dentist_id ?? (budgetId ? await budgetDentist(clinicId, budgetId) : null);
 
     // Número por pagamento: parcelas do mesmo dente não colidem no índice de número por clínica.
     const invoiceNumber = `EXT-${txId.replace(/-/g, '').slice(0, 12)}`;
@@ -473,7 +488,7 @@ export const nfseDocumentsService = {
         service_description: input.service_description ?? null,
         issued_externally: true,
         created_by: userId,
-      } as any)
+      })
       .select()
       .single();
 
@@ -483,6 +498,51 @@ export const nfseDocumentsService = {
       }
       throw error;
     }
+    return data as NfseDocument;
+  },
+
+  /**
+   * Marcação por item (orçamento + dente, sem pagamento), como antes da Task 7b.
+   * Só para item pago cujas receitas não têm tooth_index (antigas, sem como
+   * saber qual pagamento é do dente): sem isso o item ficaria sem como marcar.
+   */
+  async markToothIssuedExternally(input: MarkExternalToothInput): Promise<NfseDocument> {
+    const { clinicId, userId } = await getClinicContext();
+
+    const { data: toothDocs, error: toothError } = await nfseTable()
+      .select('*')
+      .eq('clinic_id', clinicId)
+      .eq('budget_id', input.budget_id)
+      .eq('tooth_index', input.tooth_index)
+      .eq('environment', PRODUCTION)
+      .in('status', EXISTS_STATUSES);
+    if (toothError) throw toothError;
+    const docs = (toothDocs || []) as NfseDocument[];
+    const existing = docs.find((d) => d.issued_externally && !d.financial_transaction_id);
+    if (existing) return existing;
+    if (docs.some((d) => !d.issued_externally)) {
+      throw new Error('Este pagamento já possui nota fiscal anexada.');
+    }
+
+    const dentistId = input.dentist_id ?? await budgetDentist(clinicId, input.budget_id);
+    const { data, error } = await nfseTable()
+      .insert({
+        clinic_id: clinicId,
+        patient_id: input.patient_id,
+        budget_id: input.budget_id,
+        tooth_index: input.tooth_index,
+        dentist_id: dentistId,
+        invoice_number: `EXT-${input.budget_id.replace(/-/g, '').slice(0, 8)}-${input.tooth_index}`,
+        issue_date: input.issue_date,
+        service_value: input.service_value,
+        tax_value: 0,
+        service_description: input.service_description ?? null,
+        issued_externally: true,
+        created_by: userId,
+      })
+      .select()
+      .single();
+    if (error) throw error;
     return data as NfseDocument;
   },
 
@@ -501,7 +561,10 @@ export const nfseDocumentsService = {
     if (!rows || rows.length === 0) throw new Error(NOTHING_CHANGED);
   },
 
-  /** Marcação antiga (só orçamento+dente, sem pagamento): desmarca pelo caminho de antes. */
+  /**
+   * Marcação antiga (só orçamento+dente, sem pagamento): desmarca pelo caminho
+   * de antes. Continua silenciosa com 0 linhas, como era (compatibilidade).
+   */
   async unmarkLegacyIssuedExternally(budgetId: string, toothIndex: number): Promise<void> {
     const { clinicId } = await getClinicContext();
     const { error } = await nfseTable()
@@ -515,10 +578,11 @@ export const nfseDocumentsService = {
   },
 
   /**
-   * Receitas do paciente que aceitam a marcação "emitida fora do sistema":
-   * mesma regra da lista "sem NFS-e" (depósito de crédito só a partir do corte).
+   * Receitas do paciente que aceitam a marcação "emitida fora do sistema"
+   * (mesma regra da lista "sem NFS-e": depósito de crédito só a partir do
+   * corte) e o corte do emissor, que decide até onde vale a marcação antiga.
    */
-  async listMarkablePayments(patientId: string): Promise<MarkablePayment[]> {
+  async listMarkablePayments(patientId: string): Promise<{ payments: MarkablePayment[]; cutoff: string | null }> {
     const { clinicId } = await getClinicContext();
     const [{ data: rows, error }, cutoff] = await Promise.all([
       supabase
@@ -531,9 +595,10 @@ export const nfseDocumentsService = {
       getEmissionCutoff(clinicId),
     ]);
     if (error) throw error;
-    return ((rows || []) as unknown as Array<MarkablePayment & { amount: number | string }>)
+    const payments = ((rows || []) as unknown as Array<MarkablePayment & { amount: number | string }>)
       .filter((t) => isNfseEligibleIncome(t, cutoff))
       .map((t) => ({ ...t, amount: Number(t.amount) }));
+    return { payments, cutoff };
   },
 
   async delete(id: string): Promise<void> {

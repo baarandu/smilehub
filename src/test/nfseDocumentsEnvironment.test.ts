@@ -143,6 +143,7 @@ describe('nfseDocumentsService — só notas de produção', () => {
   });
 
   it('markIssuedExternally ignora notas de teste ao checar nota existente', async () => {
+    overrides.maybeSingle = { financial_transactions: { date: '2026-11-10', related_entity_id: null, tooth_index: null, dentist_id: null } };
     await nfseDocumentsService.markIssuedExternally({
       financial_transaction_id: 'tx-1',
       patient_id: 'p',
@@ -152,7 +153,7 @@ describe('nfseDocumentsService — só notas de produção', () => {
       service_value: 100,
       dentist_id: 'd',
     });
-    // por pagamento (marcação e nota anexada) + nota anexada antiga do dente
+    // por pagamento (marcação e nota anexada) + notas do dente (vínculo amplo, sem corte)
     expect(nfseReads()).toHaveLength(3);
     expectAllReadsFiltered();
   });
@@ -173,6 +174,7 @@ describe('nfseDocumentsService — só notas de produção', () => {
   });
 
   it('markIssuedExternally checa existência com issued/substituted em produção', async () => {
+    overrides.maybeSingle = { financial_transactions: { date: '2026-11-10', related_entity_id: null, tooth_index: null, dentist_id: null } };
     await nfseDocumentsService.markIssuedExternally({
       financial_transaction_id: 'tx-1',
       patient_id: 'p', budget_id: '11111111-2222-3333-4444-555555555555', tooth_index: 0,

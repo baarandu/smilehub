@@ -1,7 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { nfseDocumentsService } from '@/services/nfseDocuments';
 import type {
-  NfseUploadInput, NfseStatus, MarkExternalNfseInput, NfseEmitInput, NfseCancelAppInput,
+  NfseUploadInput, NfseStatus, MarkExternalNfseInput, MarkExternalToothInput, NfseEmitInput, NfseCancelAppInput,
 } from '@/types/nfseDocument';
 
 export function useNfseByPatient(patientId: string | undefined) {
@@ -12,7 +12,7 @@ export function useNfseByPatient(patientId: string | undefined) {
   });
 }
 
-/** Receitas do paciente com checkbox "nota emitida" (uma linha por pagamento). */
+/** Receitas do paciente com checkbox "nota emitida" (uma linha por pagamento) e o corte do emissor. */
 export function usePatientMarkablePayments(patientId: string | undefined) {
   return useQuery({
     queryKey: ['nfse', 'markable-payments', patientId],
@@ -89,6 +89,18 @@ export function useMarkExternalNfse() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (input: MarkExternalNfseInput) => nfseDocumentsService.markIssuedExternally(input),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['nfse'] });
+      qc.invalidateQueries({ queryKey: ['nfse-report-by-dentist'] });
+    },
+  });
+}
+
+/** Marcação por item (orçamento + dente), só para item sem receita com tooth_index. */
+export function useMarkExternalToothNfse() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: MarkExternalToothInput) => nfseDocumentsService.markToothIssuedExternally(input),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['nfse'] });
       qc.invalidateQueries({ queryKey: ['nfse-report-by-dentist'] });

@@ -144,7 +144,8 @@ BEGIN
   RETURNING id INTO v_ft_idem;
   INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id,
                                              related_entity_id, tooth_index)
-  VALUES (v_clinic, 'income', 'Tratamento', current_date, 10, 'CHECKBLOCKS externa dente', v_patient,
+  -- R12 (Task 7b): vínculo amplo (orçamento+dente / descrição) só cobre pagamento antes do corte
+  VALUES (v_clinic, 'income', 'Tratamento', DATE '2019-06-01', 10, 'CHECKBLOCKS externa dente', v_patient,
           v_budget, 990101)
   RETURNING id INTO v_ft_ext_tooth;
   INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id)
@@ -152,7 +153,8 @@ BEGIN
   RETURNING id INTO v_ft_ext_ft;
   INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id,
                                              related_entity_id, tooth_index)
-  VALUES (v_clinic, 'income', 'Tratamento', current_date, 10, 'Canal - CHECKBLOCKS item 990201', v_patient,
+  -- R12 (Task 7b): vínculo amplo (orçamento+dente / descrição) só cobre pagamento antes do corte
+  VALUES (v_clinic, 'income', 'Tratamento', DATE '2019-06-01', 10, 'Canal - CHECKBLOCKS item 990201', v_patient,
           v_budget, NULL)
   RETURNING id INTO v_ft_ext_desc;
   INSERT INTO public.financial_transactions (clinic_id, type, category, date, amount, description, patient_id)
