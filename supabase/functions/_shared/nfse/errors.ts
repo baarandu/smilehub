@@ -25,6 +25,26 @@ export function displayMessage(c: ErrorCode): string {
   return `${c.code}: ${t}`.slice(0, 500);
 }
 
+// Formato não reconhecido: chaves de 1º nível + textos até 2 níveis (para diagnóstico), ≤ 500.
+function describeUnknown(v: object): string {
+  const texts: string[] = [];
+  const walk = (o: unknown, depth: number) => {
+    if (typeof o === 'string' && o.trim()) texts.push(o.trim());
+    else if (o && typeof o === 'object' && depth < 2) {
+      for (const [k, x] of Object.entries(o as Record<string, unknown>)) {
+        if (typeof x === 'string' && x.trim()) texts.push(`${k}=${x.trim()}`);
+        else if (x && typeof x === 'object') {
+          texts.push(`${k}:`);
+          walk(x, depth + 1);
+        }
+      }
+    }
+  };
+  walk(v, 0);
+  const keys = Array.isArray(v) ? `lista(${v.length})` : Object.keys(v).join(',');
+  return `[${keys}] ${texts.join(' | ')}`.slice(0, 500);
+}
+
 function toCode(o: unknown): ErrorCode | null {
   if (!o || typeof o !== 'object') return null;
   const r = o as Record<string, unknown>;
@@ -49,13 +69,16 @@ export function parseErrorBody(body: unknown): ErrorCode[] {
       const v = b[k];
       if (Array.isArray(v)) {
         // Respostas de eventos trazem "erro" como lista.
+        const before = out.length;
         for (const e of v) { const c = toCode(e); if (c) out.push(c); }
+        if (out.length === before && v.length) out.push({ code: 'SEM_CODIGO', message: describeUnknown(v) });
       } else if (typeof v === 'string' && v.trim()) {
         // Texto sem código: não prova rejeição (o cliente não o usa para classificar), só explica.
         out.push({ code: 'SEM_CODIGO', message: v.trim().slice(0, 500) });
       } else {
         const c = toCode(v);
         if (c) out.push(c);
+        else if (v && typeof v === 'object') out.push({ code: 'SEM_CODIGO', message: describeUnknown(v) });
       }
     }
     return out;

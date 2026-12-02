@@ -52,3 +52,12 @@ Deno.test('parseErrorBody: "erro" como lista (resposta de eventos) e chaves minÃ
 Deno.test('parseErrorBody: "erros"/"erro" com objeto aninhado em mensagem/descricao como string', () => {
   assertEquals(parseErrorBody({ erro: 'Falha interna' }), [{ code: 'SEM_CODIGO', message: 'Falha interna' }]);
 });
+
+Deno.test('parseErrorBody: formato desconhecido de "erro" vira SEM_CODIGO com chaves e textos (diagnÃ³stico)', () => {
+  const c = parseErrorBody({ erro: { Mensagem: 'Falha ao registrar evento', Detalhe: { Motivo: 'x' }, n: 3 } });
+  assertEquals(c.length, 1);
+  assertEquals(c[0].code, 'SEM_CODIGO');
+  assertEquals(c[0].message.includes('Falha ao registrar evento'), true);
+  assertEquals(c[0].message.includes('Motivo'), true);
+  assertEquals(c[0].message.includes('[Mensagem,Detalhe,n]'), true);
+});
