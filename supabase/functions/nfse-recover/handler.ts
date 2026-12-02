@@ -32,7 +32,13 @@ export type Deps = {
 const FN = "nfse-recover";
 /** = ORPHAN_AFTER_MS (120 s), no formato interval do Postgres */
 const ORPHAN_INTERVAL = "2 minutes";
-const BATCH_LIMIT = 20;
+/**
+ * Lote pequeno + orçamento de tempo: a claim carimba last_attempt_at de todas as linhas de uma vez e cada
+ * uma pode levar 30–40 s (relé). Nenhum item começa depois de BATCH_BUDGET_MS (60 s < ORPHAN_AFTER 120 s),
+ * para que outra execução nunca reivindique uma nota ainda em trabalho. As não iniciadas ficam para a próxima.
+ */
+const BATCH_LIMIT = 5;
+const BATCH_BUDGET_MS = 60_000;
 const RECOVERABLE = ["processing", "pending_check", "queued"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -239,13 +245,17 @@ async function handleMember(c: Run, documentId: string): Promise<Response> {
 }
 
 async function handleBatch(c: Run): Promise<Response> {
-  const { supabase, log } = c;
+  const { supabase, log, clock } = c;
+  const startedAt = clock().getTime();
   const { data, error } = await supabase.rpc("nfse_claim_due", { p_limit: BATCH_LIMIT, p_orphan_after: ORPHAN_INTERVAL });
   if (error) throw new Error("claim_failed");
   const rows = claimed(data);
   const contexts = new Map<string, Promise<IssuerContext>>();
   const byStatus: Record<string, number> = {};
+  let processed = 0;
   for (const row of rows) {
+    if (clock().getTime() - startedAt >= BATCH_BUDGET_MS) break;
+    processed++;
     let status: string;
     try {
       if (!row.issuer_id) throw new Error("no_issuer");
@@ -264,7 +274,9 @@ async function handleBatch(c: Run): Promise<Response> {
     }
     byStatus[status] = (byStatus[status] ?? 0) + 1;
   }
-  return json(200, { processed: rows.length, by_status: byStatus });
+  const deferred = rows.length - processed;
+  if (deferred > 0) log.warn("lote parou pelo orçamento de tempo", { deferred });
+  return json(200, { processed, ...(deferred > 0 ? { deferred } : {}), by_status: byStatus });
 }
 
 export async function handler(req: Request, deps: Deps): Promise<Response> {

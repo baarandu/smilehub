@@ -266,13 +266,14 @@ export async function sendReservedDps(
   if (opts.checkFirst) {
     const h = await client.headDps(doc.dps_id);
     const at = clock().toISOString();
-    if (!h.ok && recover && h.kind === "client_config") return keepStatus(at, "client_config_kept", h);
-    if (!h.ok && recover && h.kind === "unavailable" && doc.status === "queued") {
-      // governo fora do ar também na consulta: a nota da fila continua na fila (sem POST)
+    if (!h.ok && recover && doc.status === "queued") {
+      // Nota da fila: todo POST anterior voltou 503/429 (nunca chegou). HEAD é só leitura: falhar
+      // (timeout, rede, incerto, 503, relé) não cria dúvida nova → continua na fila, sem POST.
       const out = await queue(at, h.retryAfterSeconds);
-      audit("check_unavailable_queued", h);
+      audit(h.kind === "client_config" ? "client_config_kept" : "check_failed_queued", h);
       return out;
     }
+    if (!h.ok && recover && h.kind === "client_config") return keepStatus(at, "client_config_kept", h);
     if (!h.ok) {
       // não dá para saber se a DPS chegou: nunca reenviar no escuro
       audit("check_uncertain", h);

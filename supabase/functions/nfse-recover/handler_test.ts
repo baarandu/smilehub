@@ -190,7 +190,7 @@ function makeClientFor(m: Mock, calls: Calls) {
 
 async function run(
   db: RecoverDb,
-  o: { token?: string; body?: unknown; cron?: string; at?: Date; mock?: Mock; cronSecret?: string } = {},
+  o: { token?: string; body?: unknown; cron?: string; at?: Date; mock?: Mock; cronSecret?: string; clock?: () => Date } = {},
 ) {
   const at = o.at ?? NOW;
   db.now = at;
@@ -209,7 +209,7 @@ async function run(
       keyB64: KEY,
       cronSecret: o.cronSecret ?? CRON,
       makeClient: makeClientFor(o.mock ?? {}, calls),
-      now: () => at,
+      now: o.clock ?? (() => at),
     })
   );
   const text = await res.text();
@@ -432,7 +432,7 @@ Deno.test("batch sem header → 401; com header → processa só as linhas devol
   });
   assertEquals(r.status, 200);
   assertEquals(r.body, { processed: 2, by_status: { issued: 2 } });
-  assertEquals(db.rpcCalls.find((c) => c.fn === "nfse_claim_due")!.args, { p_limit: 20, p_orphan_after: "2 minutes" });
+  assertEquals(db.rpcCalls.find((c) => c.fn === "nfse_claim_due")!.args, { p_limit: 5, p_orphan_after: "2 minutes" });
   assertEquals(doc(db, DOC).status, "issued");
   assertEquals(doc(db, DOC2).status, "pending_check"); // não devolvida pelo claim: intocada
   assertEquals(doc(db, DOC2).attempt_count, 1);
@@ -539,4 +539,73 @@ Deno.test("logs e auditoria sem CPF do tomador, nome, DPS compactado ou segredo 
   const b = await run(db, { body: { batch: true }, cron: CRON, at: new Date(NOW.getTime() + 10 * 60_000) });
   const all = r.out + b.out + JSON.stringify(db.tables.audit_logs);
   for (const s of ["12345678909", "Fulano", "H4sI", "<DPS", CRON]) assertFalse(all.includes(s), s);
+});
+
+for (
+  const [name, head] of [
+    ["queued + HEAD timeout → continua queued com próxima tentativa", () => fail("timeout")],
+    ["queued + HEAD uncertain → continua queued", () => fail("uncertain", 500)],
+    ["queued + HEAD network → continua queued", () => fail("network")],
+  ] as [string, () => R<{ exists: boolean }>][]
+) {
+  Deno.test(name, async () => {
+    const db = await seed([docRow({
+      status: "queued",
+      attempt_count: 1,
+      next_attempt_at: ago(60_000),
+      queued_since: ago(6 * 60_000),
+      last_attempt_at: ago(6 * 60_000),
+    })]);
+    const r = await run(db, { token: "tok-admin", mock: { head } });
+    assertEquals(r.body, { status: "queued", stale: false });
+    assertEquals(r.calls.seq, ["head"]); // sem POST
+    assertEquals(doc(db).status, "queued");
+    assertEquals(doc(db).attempt_count, 2);
+    assertEquals(doc(db).next_attempt_at, later(15 * 60_000));
+    assertEquals(doc(db).queued_since, ago(6 * 60_000));
+    assertFalse(db.updates.some((u) => u.patch.status === "pending_check"));
+  });
+}
+
+Deno.test("batch pede no máximo 5 linhas ao claim", async () => {
+  const docs = Array.from({ length: 8 }, (_, i) =>
+    docRow({
+      id: crypto.randomUUID(),
+      dps_id: dpsIdOf(10 + i),
+      dps_number: 10 + i,
+      last_attempt_at: ago((20 + i) * 60_000),
+    }));
+  const db = await seed(docs);
+  const r = await run(db, { body: { batch: true }, cron: CRON, mock: { head: () => ({ ok: true, status: 200, data: { exists: true } }) } });
+  assertEquals(db.rpcCalls.find((c) => c.fn === "nfse_claim_due")!.args.p_limit, 5);
+  assertEquals(r.body, { processed: 5, by_status: { issued: 5 } });
+  assertEquals(db.tables.nfse_documents.filter((d) => d.status === "pending_check").length, 3);
+});
+
+Deno.test("batch respeita orçamento de tempo: para antes de iniciar item após 60 s", async () => {
+  const ids = [DOC, DOC2, DOC3];
+  const db = await seed(ids.map((id, i) =>
+    docRow({ id, dps_id: dpsIdOf(7 + i), dps_number: 7 + i, last_attempt_at: ago((30 - i) * 60_000) })
+  ));
+  // cada HEAD "demora" 35 s: o 1º item começa em t0, o 2º em t0+35 s, o 3º começaria em t0+70 s → não começa
+  let t = NOW.getTime();
+  const r = await run(db, {
+    body: { batch: true },
+    cron: CRON,
+    clock: () => new Date(t),
+    mock: {
+      head: () => {
+        t += 35_000;
+        return { ok: true, status: 200, data: { exists: true } };
+      },
+    },
+  });
+  assertEquals(r.status, 200);
+  assertEquals(r.body, { processed: 2, deferred: 1, by_status: { issued: 2 } });
+  assertEquals(r.calls.seq.filter((s) => s === "head").length, 2);
+  assertEquals(doc(db, DOC).status, "issued");
+  assertEquals(doc(db, DOC2).status, "issued");
+  // a 3ª foi reivindicada (last_attempt_at carimbado) mas não começou: fica para a próxima execução
+  assertEquals(doc(db, DOC3).status, "pending_check");
+  assertEquals(doc(db, DOC3).last_attempt_at, NOW.toISOString());
 });

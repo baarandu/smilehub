@@ -13,7 +13,8 @@
 --                              'Header x-nfse-cron do job nfse-recover');
 -- Para trocar depois: vault.update_secret(<id>, '<novo valor>').
 --
--- A função processa até 20 notas por chamada (nfse_claim_due), em série:
+-- A função pede até 5 notas por chamada (nfse_claim_due) e as processa em série,
+-- sem iniciar nenhuma depois de 60 s (as restantes ficam para a próxima execução):
 -- pending_check/processing órfãs, fila vencida e cancelamentos a confirmar.
 -- Nunca reserva número nem marca cancelada sem confirmação do governo.
 -- ============================================================
