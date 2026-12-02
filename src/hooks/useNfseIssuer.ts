@@ -34,6 +34,8 @@ export function useVerifyNfseIssuer(clinicId: string | null | undefined) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (issuerId: string) => nfseIssuersService.verify(issuerId),
+    // A tela mostra a mensagem específica; sem isto o onError global também mostraria "Erro inesperado".
+    onError: () => {},
     onSettled: () => qc.invalidateQueries({ queryKey: key(clinicId) }),
   });
 }
@@ -42,6 +44,8 @@ export function useEmitNfseTest(clinicId: string | null | undefined) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (input: NfseTestNoteInput) => nfseIssuersService.emitTest(input),
+    // A tela mostra a mensagem específica; sem isto o onError global também mostraria "Erro inesperado".
+    onError: () => {},
     onSettled: () => qc.invalidateQueries({ queryKey: key(clinicId) }),
   });
 }
@@ -51,6 +55,8 @@ export function useCancelNfseTest(clinicId: string | null | undefined) {
   return useMutation({
     mutationFn: (v: { documentId: string; justificativa: string }) =>
       nfseIssuersService.cancelTest(v.documentId, v.justificativa),
+    // A tela mostra a mensagem específica; sem isto o onError global também mostraria "Erro inesperado".
+    onError: () => {},
     onSettled: () => qc.invalidateQueries({ queryKey: key(clinicId) }),
   });
 }

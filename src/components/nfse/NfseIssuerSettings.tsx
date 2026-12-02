@@ -255,7 +255,7 @@ function NfseIssuerSettingsContent() {
         amount: Math.round(amountNumber * 100) / 100, competence: `${competence}-01`,
       });
       if (r.status === 'pending_check') setNoteMsg(nfseErrorMessage({ code: 'pending_check' }));
-      else if (r.status === 'rejected') setNoteMsg(nfseErrorMessage({ code: 'verify_rejected', codes: r.codes }));
+      else if (r.status === 'rejected') setNoteMsg(nfseErrorMessage({ code: 'note_rejected', codes: r.codes }));
       else setNoteMsg('Nota de teste emitida (sem validade fiscal).');
     } catch (e) {
       setNoteMsg(e instanceof NfseFunctionError ? nfseErrorMessage(e.payload) : nfseErrorMessage({ code: 'internal_error' }));

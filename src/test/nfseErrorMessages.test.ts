@@ -12,3 +12,11 @@ describe('nfseErrorMessage', () => {
     expect(nfseErrorMessage({ code: 'expired' })).toMatch(/vencido/i);
   });
 });
+
+describe('nfseErrorMessage: rejeição da emissão', () => {
+  it('note_rejected fala da nota, não da verificação, e traz o motivo do governo', () => {
+    const msg = nfseErrorMessage({ code: 'note_rejected', codes: [{ code: 'E0712', message: 'E0712: motivo' }] });
+    expect(msg).toBe('A nota foi rejeitada pelo governo: E0712: motivo');
+    expect(msg).not.toMatch(/verificação/i);
+  });
+});

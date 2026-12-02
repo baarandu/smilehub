@@ -14,6 +14,7 @@ const MESSAGES: Record<string, string> = {
   government_unavailable: 'Sistema do governo indisponível — tente mais tarde',
   client_config: 'Falha de configuração do certificado no servidor — contate o suporte',
   verify_rejected: 'A verificação foi rejeitada pelo governo.',
+  note_rejected: 'A nota foi rejeitada pelo governo',
   not_verified: 'Verifique o certificado e o município antes de emitir a nota de teste.',
   invalid_input: 'Dados da nota inválidos. Confira CPF, nome, valor e descrição.',
   bad_request: 'Requisição inválida.',
