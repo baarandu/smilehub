@@ -12,7 +12,7 @@ import { formatMoney, getToothDisplayName, formatDisplayDate, calculateBudgetSta
 import type { BudgetWithItems } from '@/types/database';
 import { PaymentMethodDialog, type PayerData } from './PaymentMethodDialog';
 import { financialService } from '@/services/financial';
-import { cashAmount, createsIncome } from './paymentAmounts';
+import { cashAmount, createsIncome, paidItemMethod } from './paymentAmounts';
 import { getPatientById } from '@/services/patients';
 import { incomeTaxService } from '@/services/incomeTaxService';
 import type { PJSource } from '@/types/incomeTax';
@@ -21,7 +21,10 @@ import { receivablesService } from '@/services/receivables';
 import { ConfirmReceivableDialog } from './ConfirmReceivableDialog';
 import type { PaymentReceivable } from '@/types/receivables';
 import { useNfseByPatient, useMarkExternalNfse, useMarkExternalToothNfse, useUnmarkExternalNfse, usePatientMarkablePayments } from '@/hooks/useNfseDocuments';
-import { itemMarkMode, markStateForPayment, paymentCheckbox, paymentsForTooth, type MarkablePayment } from './nfseMarkRows';
+import {
+  creditItemCheckbox, creditItemMark, isCreditOnlyPayment, isPaidWithCreditOnly, itemMarkMode, markStateForPayment,
+  paymentCheckbox, paymentsForTooth, unmarkTarget, type MarkablePayment,
+} from './nfseMarkRows';
 import { PATIENT_CREDIT_CATEGORY } from '@/services/nfseDocuments';
 import { NfseUploadDialog } from '@/components/nfse/NfseUploadDialog';
 import { NfseStatusBadge } from '@/components/nfse/NfseStatusBadge';
@@ -296,10 +299,12 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
       // também é usada ao marcar o item como pago (mais adiante).
       const effectivePaymentDate = paymentDate || toLocalDateString(new Date());
 
-      // 2. Create Financial Transactions (if a payment method other than just credit was used)
-      if (createsIncome(method)) {
-        const discountAmount = breakdown?.discountAmount || 0;
-        const totalAmount = cashAmount(getItemValue(selectedItem), discountAmount, creditUsed);
+      // 2. Create Financial Transactions só para a parte em dinheiro: pago 100%
+      //    com crédito (qualquer método escolhido) não cria receita (Task 7d)
+      const discountAmount = breakdown?.discountAmount || 0;
+      const totalAmount = cashAmount(getItemValue(selectedItem), discountAmount, creditUsed);
+      const incomeCreated = createsIncome(method, totalAmount);
+      if (incomeCreated) {
 
         // When anticipated (toggle on, or "antecipar automaticamente" enabled in settings),
         // the whole payment is a single revenue entry in the registration month.
@@ -414,13 +419,13 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
           installments: method === 'credit' ? (installments || 1) : 1,
         } as any);
       }
-      } // End of method !== 'credit_balance'
+      } // End of incomeCreated
 
       // Update item status
       teeth[selectedItem.toothIndex] = {
         ...teeth[selectedItem.toothIndex],
         status: 'paid',
-        paymentMethod: (creditUsed > 0 && method === 'credit_balance') ? 'credit_balance' : method as any,
+        paymentMethod: paidItemMethod(method, creditUsed, totalAmount) as any,
         paymentInstallments: installments, // Keep original installments for record
         paymentDate: effectivePaymentDate,
         financialBreakdown: { ...breakdown, creditUsed } // Save breakdown and credit used in notes for history
@@ -436,7 +441,12 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
         status: newBudgetStatus
       });
 
-      toast({ title: "Pagamento Registrado", description: "O item foi marcado como pago e lançado no financeiro." });
+      toast({
+        title: "Pagamento Registrado",
+        description: incomeCreated
+          ? "O item foi marcado como pago e lançado no financeiro."
+          : "O item foi marcado como pago com o crédito do paciente.",
+      });
       loadData(); // Reload to refresh lists
     } catch (error) {
       console.error(error);
@@ -522,9 +532,18 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
       }
     });
 
+  // R13: item pago 100% com crédito não aceita marcação nova; a que já existe
+  // aparece como "registro antigo" e só pode ser desmarcada.
+  const handleUnmarkCreditItemNfse = (item: ItemToPay, mark: NonNullable<ReturnType<typeof creditItemMark>>) =>
+    runNfseToggle(`${item.budgetId}-${item.toothIndex}`, async () => {
+      await unmarkExternalNfse.mutateAsync(unmarkTarget(mark));
+      toast({ title: 'Marcação removida' });
+    });
+
   const renderPaymentNfseRow = (payment: MarkablePayment, item?: ItemToPay) => {
     const state = markStateForPayment(payment, nfseDocs, emissionCutoff);
-    const box = paymentCheckbox(state);
+    // R13: receita de R$ 0 (legado do 100% crédito) ou item pago com crédito
+    const box = paymentCheckbox(state, { creditOnly: isCreditOnlyPayment(payment, item?.tooth) });
     const checkboxId = `nfse-issued-${payment.id}`;
     return (
       <div key={payment.id} className="flex items-center gap-2">
@@ -533,7 +552,7 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
         </span>
         {state.kind === 'note' ? (
           <NfseStatusBadge status={state.doc.status} invoiceNumber={state.doc.invoice_number} />
-        ) : (
+        ) : !box.show ? null : (
           <>
             <Checkbox
               id={checkboxId}
@@ -909,6 +928,34 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
                                     status={fullNfse.status}
                                     invoiceNumber={fullNfse.invoice_number}
                                   />
+                                );
+                              }
+                              // R13: pago 100% com crédito → sem checkbox, salvo marcação já existente
+                              if (isPaidWithCreditOnly(item.tooth)) {
+                                const mark = creditItemMark(nfseDocs, item.budgetId, item.toothIndex);
+                                const box = creditItemCheckbox(mark);
+                                return (
+                                  <>
+                                    {attachButton}
+                                    {mark && box.show && (
+                                      <div className="flex items-center gap-2">
+                                        <Checkbox
+                                          id={itemCheckboxId}
+                                          checked={box.checked}
+                                          disabled={box.disabled || togglingNfseKey === itemKey}
+                                          onCheckedChange={(checked) => {
+                                            if (checked !== true) handleUnmarkCreditItemNfse(item, mark);
+                                          }}
+                                        />
+                                        <Label
+                                          htmlFor={itemCheckboxId}
+                                          className="text-[10px] text-slate-500 font-normal cursor-pointer"
+                                        >
+                                          {box.label}
+                                        </Label>
+                                      </div>
+                                    )}
+                                  </>
                                 );
                               }
                               return (

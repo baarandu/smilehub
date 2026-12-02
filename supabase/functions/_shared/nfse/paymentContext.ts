@@ -10,6 +10,8 @@ export type Block =
   // fica para o caso de a migration ser revertida (rollback)
   | "patient_credit"
   | "payment_date_missing"
+  // valor nulo, zero ou negativo (Task 7d, 20261202_nfse_fase2_zero_amount.sql)
+  | "invalid_amount"
   | "active_note"
   | "external_note"
   | "before_cutoff"

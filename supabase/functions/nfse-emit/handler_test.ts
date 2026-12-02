@@ -623,6 +623,40 @@ Deno.test("despesa → 400 not_income, nada reservado", async () => {
   assertEquals(reserves(db).length, 0);
 });
 
+// Task 7d (decisão de 02/12/2026): receita de valor zero nunca vira nota; o banco
+// devolve o bloqueio invalid_amount e a reserva recusa com NFSE_INVALID_AMOUNT.
+Deno.test("receita de R$ 0 → prévia com bloqueio invalid_amount; emitir → 400 invalid_amount, nada reservado", async () => {
+  for (const amount of [0, -5]) {
+    const db = await seedPay({ ft: { amount } });
+    const f = fakeClient(ok);
+    const p = await call(db, PREVIEW, "tok-admin", f);
+    assertEquals(p.status, 200);
+    assertEquals(p.body.blocks, ["invalid_amount"]);
+    const r = await call(db, EMIT, "tok-admin", f);
+    assertEquals(r.status, 400);
+    assertEquals(r.body, { code: "invalid_amount" });
+    assertEquals(reserves(db).length, 0);
+    assertEquals(f.posts.length, 0);
+    assertEquals(db.tables.nfse_documents.length, 0);
+  }
+});
+
+Deno.test("reserva recusa NFSE_INVALID_AMOUNT (valor zerado entre a leitura e a reserva) → 400 invalid_amount", async () => {
+  const db = await seedPay();
+  const rpc = db.rpc.bind(db);
+  db.rpc = (fn: string, args: Record<string, unknown> = {}) => {
+    if (fn === "nfse_reserve_dps") db.tables.financial_transactions[0].amount = 0;
+    return rpc(fn, args);
+  };
+  const f = fakeClient(ok);
+  const r = await call(db, EMIT, "tok-admin", f);
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "invalid_amount" });
+  assertEquals(reserves(db).length, 1);
+  assertEquals(f.posts.length, 0);
+  assertEquals(db.tables.nfse_documents.length, 0);
+});
+
 // Task 7c (decisão de 02/12/2026): a nota do crédito do paciente sai no DEPÓSITO,
 // a partir da data de corte; antes dela o depósito é bloqueado como qualquer receita.
 Deno.test("depósito de crédito do paciente a partir do corte → prévia sem bloqueio e emite", async () => {

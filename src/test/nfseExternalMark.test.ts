@@ -54,7 +54,8 @@ vi.mock('@/services/clinicContext', () => ({
 
 import { nfseDocumentsService } from '@/services/nfseDocuments';
 import {
-  itemMarkMode, markStateForPayment, paymentCheckbox, paymentsForTooth, type MarkablePayment,
+  creditItemCheckbox, creditItemMark, isCreditOnlyPayment, isPaidWithCreditOnly, itemMarkMode, markStateForPayment,
+  paymentCheckbox, paymentsForTooth, unmarkTarget, type MarkablePayment,
 } from '@/components/patients/nfseMarkRows';
 import type { NfseDocument } from '@/types/nfseDocument';
 
@@ -274,5 +275,99 @@ describe('checkbox por pagamento (linhas)', () => {
     expect(markStateForPayment(deposit, [doc({ budget_id: null, tooth_index: null })]).kind).toBe('unmarked');
     expect(markStateForPayment(deposit, [doc({ financial_transaction_id: 'dep-1', budget_id: null, tooth_index: null })]).kind)
       .toBe('marked');
+  });
+});
+
+// R13 (decisão do usuário, 02/12/2026): pagamento com crédito nunca gera nota
+// (a nota sai no depósito). Item pago 100% com crédito não aceita marcação nova;
+// marcação que já existe (de quando a nota ia no "uso" do crédito) continua
+// visível, marcada como "registro antigo" e desmarcável.
+describe('item pago 100% com crédito (R13)', () => {
+  beforeEach(() => {
+    queries.length = 0;
+    for (const k of Object.keys(responses)) delete responses[k];
+    delete overrides.single;
+    overrides.maybeSingle = { financial_transactions: txRow('2026-11-10') };
+  });
+
+  const creditTooth = { paymentMethod: 'credit_balance' };
+
+  it('item pago 100% com crédito não tem checkbox de nota', () => {
+    expect(isPaidWithCreditOnly(creditTooth)).toBe(true);
+    expect(isPaidWithCreditOnly({ paymentMethod: 'pix' })).toBe(false);
+    // sem receita com tooth_index → caminho por item, sem checkbox
+    expect(itemMarkMode([], BUDGET, 0)).toBe('per-item');
+    expect(creditItemCheckbox(creditItemMark([], BUDGET, 0)).show).toBe(false);
+    // receita legada de R$ 0 (PIX coberto pelo crédito): linha sem checkbox
+    const zero = payment('tx-0', '2026-11-10', { amount: 0 });
+    expect(isCreditOnlyPayment(zero)).toBe(true);
+    expect(isCreditOnlyPayment(payment('tx-1', '2026-11-10'))).toBe(false);
+    expect(isCreditOnlyPayment(payment('tx-1', '2026-11-10'), creditTooth)).toBe(true);
+    expect(paymentCheckbox(markStateForPayment(zero, []), { creditOnly: true }).show).toBe(false);
+  });
+
+  it('item pago 100% com crédito sem marcação → sem checkbox', () => {
+    // marcação cancelada, de outro dente ou nota de teste não contam
+    const docs = [
+      doc({ id: 'cx', status: 'canceled' }),
+      doc({ id: 'other', tooth_index: 1 }),
+      doc({ id: 'tst', environment: 'test', issued_externally: false, issuer_id: 'i', status: 'queued' }),
+    ];
+    expect(creditItemMark(docs, BUDGET, 0)).toBeUndefined();
+    expect(creditItemCheckbox(creditItemMark(docs, BUDGET, 0))).toMatchObject({ show: false });
+    const zero = payment('tx-0', '2026-11-10', { amount: 0 });
+    expect(paymentCheckbox(markStateForPayment(zero, [doc({ id: 'cx', status: 'canceled', financial_transaction_id: 'tx-0' })]), { creditOnly: true }).show)
+      .toBe(false);
+  });
+
+  it("item pago 100% com crédito já marcado → checkbox marcado 'registro antigo', desmarcável", () => {
+    // marcação antiga do dente (sem pagamento)
+    const legacy = doc({ id: 'old', financial_transaction_id: null });
+    expect(creditItemMark([legacy], BUDGET, 0)).toBe(legacy);
+    expect(creditItemCheckbox(legacy)).toEqual({
+      show: true, checked: true, disabled: false, label: 'Nota fiscal emitida (registro antigo)',
+    });
+    expect(unmarkTarget(legacy)).toEqual({ budgetId: BUDGET, toothIndex: 0 });
+    // marcação por pagamento (receita de R$ 0 sem tooth_index, ou gravada com orçamento+dente)
+    const perPayment = doc({ id: 'pp', financial_transaction_id: 'tx-0' });
+    expect(creditItemMark([perPayment], BUDGET, 0)).toBe(perPayment);
+    expect(creditItemCheckbox(perPayment)).toMatchObject({ show: true, checked: true, disabled: false });
+    expect(unmarkTarget(perPayment)).toEqual({ financialTransactionId: 'tx-0' });
+    // linha da receita de R$ 0 marcada: mesma coisa no caminho por pagamento
+    const zero = payment('tx-0', '2026-11-10', { amount: 0 });
+    expect(paymentCheckbox(markStateForPayment(zero, [perPayment]), { creditOnly: true })).toEqual({
+      show: true, checked: true, disabled: false, label: 'NF emitida (registro antigo)',
+    });
+    // coberta pela marcação antiga do dente: continua visível (desmarca pelo dente)
+    expect(paymentCheckbox(markStateForPayment(zero, [legacy]), { creditOnly: true })).toMatchObject({
+      show: true, checked: true, label: 'NF emitida (registro antigo)',
+    });
+  });
+
+  it('desmarcar marcação existente em item pago com crédito funciona e o checkbox some', async () => {
+    const legacy = doc({ id: 'old', financial_transaction_id: null });
+    const perPayment = doc({ id: 'pp', financial_transaction_id: 'tx-0' });
+
+    // por pagamento
+    responses.nfse_documents = [{ id: 'pp' }];
+    const t1 = unmarkTarget(perPayment);
+    expect('financialTransactionId' in t1).toBe(true);
+    await nfseDocumentsService.unmarkIssuedExternally((t1 as { financialTransactionId: string }).financialTransactionId);
+    expect(eqArgs(writes('delete')[0])).toContainEqual(['financial_transaction_id', 'tx-0']);
+    expect(creditItemCheckbox(creditItemMark([], BUDGET, 0)).show).toBe(false);
+    const zero = payment('tx-0', '2026-11-10', { amount: 0 });
+    expect(paymentCheckbox(markStateForPayment(zero, []), { creditOnly: true }).show).toBe(false);
+
+    // antiga (orçamento + dente)
+    queries.length = 0;
+    const t2 = unmarkTarget(legacy) as { budgetId: string; toothIndex: number };
+    await nfseDocumentsService.unmarkLegacyIssuedExternally(t2.budgetId, t2.toothIndex);
+    const [del] = writes('delete');
+    expect(eqArgs(del)).toContainEqual(['budget_id', BUDGET]);
+    expect(eqArgs(del)).toContainEqual(['tooth_index', 0]);
+    expect(creditItemCheckbox(creditItemMark([], BUDGET, 0)).show).toBe(false);
+
+    // marcar uma nova continua impossível: sem marcação não há checkbox
+    expect(creditItemCheckbox(undefined)).toMatchObject({ show: false, checked: false });
   });
 });

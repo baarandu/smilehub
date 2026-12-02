@@ -128,6 +128,7 @@ const RESERVE_CODES: [RegExp, string][] = [
   [/^NFSE_CUTOFF_NOT_SET/, "cutoff_not_set"],
   [/^NFSE_PATIENT_CREDIT/, "patient_credit"],
   [/^NFSE_PAYMENT_DATE_MISSING/, "payment_date_missing"],
+  [/^NFSE_INVALID_AMOUNT/, "invalid_amount"],
   [/^NFSE_PRODUCTION_LOCKED/, "production_locked"],
   [/não é receita/, "not_income"],
 ];

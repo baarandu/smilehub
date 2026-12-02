@@ -63,8 +63,19 @@ export function markStateForPayment<D extends Doc>(
   return { kind: 'unmarked' };
 }
 
-/** Checkbox da linha do pagamento (sem checkbox quando já há nota). */
-export function paymentCheckbox(state: MarkState): { show: boolean; checked: boolean; disabled: boolean; label: string } {
+type Checkbox = { show: boolean; checked: boolean; disabled: boolean; label: string };
+
+/**
+ * Checkbox da linha do pagamento (sem checkbox quando já há nota).
+ * `creditOnly` (R13): pagamento com crédito nunca gera nota — sem marcação,
+ * sem checkbox; marcação que já existe aparece como "registro antigo" e
+ * continua desmarcável.
+ */
+export function paymentCheckbox(state: MarkState, opts: { creditOnly?: boolean } = {}): Checkbox {
+  if (opts.creditOnly) {
+    if (state.kind === 'unmarked') return { show: false, checked: false, disabled: true, label: '' };
+    if (state.kind === 'marked') return { show: true, checked: true, disabled: false, label: 'NF emitida (registro antigo)' };
+  }
   switch (state.kind) {
     case 'note':
       return { show: false, checked: true, disabled: true, label: '' };
@@ -76,4 +87,42 @@ export function paymentCheckbox(state: MarkState): { show: boolean; checked: boo
     default:
       return { show: true, checked: false, disabled: false, label: 'NF emitida' };
   }
+}
+
+// ---- R13 (decisão do usuário, 02/12/2026): item pago 100% com crédito ----
+// A nota do crédito sai no depósito (Task 7c); o pagamento com crédito nunca
+// gera nota, e marcá-lo contaria o dinheiro duas vezes. Marcações que já
+// existem (de quando a nota ia no "uso" do crédito) continuam valendo nos
+// totais: ficam visíveis como "registro antigo" e desmarcáveis.
+
+/** Item do orçamento pago 100% com o crédito do paciente (sem receita). */
+export function isPaidWithCreditOnly(tooth: { paymentMethod?: string | null }): boolean {
+  return tooth.paymentMethod === 'credit_balance';
+}
+
+/** Linha de pagamento que não aceita marcação nova: receita de valor <= 0 (legado do 100% crédito) ou item pago com crédito. */
+export function isCreditOnlyPayment(payment: Pick<MarkablePayment, 'amount'>, tooth?: { paymentMethod?: string | null }): boolean {
+  return !(Number(payment.amount) > 0) || (!!tooth && isPaidWithCreditOnly(tooth));
+}
+
+/** Marcação "emitida fora do sistema" já existente no dente (antiga ou por pagamento). */
+export function creditItemMark<D extends Doc>(docs: D[], budgetId: string, toothIndex: number): D | undefined {
+  return docs.find(
+    (d) => d.budget_id === budgetId && d.tooth_index === toothIndex && d.issued_externally && isExistingNote(d),
+  );
+}
+
+/** Checkbox do item pago 100% com crédito: só aparece se já houver marcação (para desmarcar). */
+export function creditItemCheckbox(mark: Doc | undefined): Checkbox {
+  return mark
+    ? { show: true, checked: true, disabled: false, label: 'Nota fiscal emitida (registro antigo)' }
+    : { show: false, checked: false, disabled: true, label: '' };
+}
+
+/** Como desmarcar: por pagamento quando a marcação tem pagamento; senão pelo dente (antiga). */
+export function unmarkTarget(
+  mark: Doc,
+): { financialTransactionId: string } | { budgetId: string; toothIndex: number } {
+  if (mark.financial_transaction_id) return { financialTransactionId: mark.financial_transaction_id };
+  return { budgetId: mark.budget_id as string, toothIndex: mark.tooth_index as number };
 }

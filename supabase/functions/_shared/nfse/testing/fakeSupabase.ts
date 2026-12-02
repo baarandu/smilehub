@@ -133,6 +133,8 @@ export class FakeSupabase {
     const out: string[] = [];
     // depósito de 'Crédito do Paciente' não tem bloqueio próprio (Task 7c)
     if (!ft.date) out.push("payment_date_missing");
+    // receita de valor zero nunca vira nota (Task 7d)
+    if (ft.amount == null || Number(ft.amount) <= 0) out.push("invalid_amount");
     const active = this.activeDoc(ftId, env);
     if (active) out.push(active.issuer_id ? "active_note" : "external_note");
     const external = (this.tables.nfse_documents ?? []).some((n) =>
@@ -176,6 +178,7 @@ export class FakeSupabase {
         not_income: "nfse_reserve_dps: pagamento não é receita",
         patient_credit: "NFSE_PATIENT_CREDIT: x",
         payment_date_missing: "NFSE_PAYMENT_DATE_MISSING: x",
+        invalid_amount: "NFSE_INVALID_AMOUNT: x",
         external_note: "NFSE_EXTERNAL_NOTE: x",
         before_cutoff: "NFSE_BEFORE_CUTOFF: x",
         cutoff_not_set: "NFSE_CUTOFF_NOT_SET: x",

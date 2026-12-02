@@ -50,7 +50,7 @@ const { queries, mockFrom, mockRpc, responses, overrides } = vi.hoisted(() => {
     return builder;
   };
 
-  const mockRpc = () => Promise.resolve({ data: [], error: null });
+  const mockRpc = (fn: string) => Promise.resolve({ data: responses[`rpc:${fn}`] ?? [], error: null });
   return { queries, mockFrom, mockRpc, responses, overrides };
 });
 
@@ -72,7 +72,7 @@ vi.mock('@/services/clinicContext', () => ({
   getClinicContext: () => Promise.resolve({ clinicId: 'clinic-1', userId: 'user-1' }),
 }));
 
-import { nfseDocumentsService, isNfseEligibleIncome } from '@/services/nfseDocuments';
+import { nfseDocumentsService, isNfseEligibleIncome, hasNfseAmount } from '@/services/nfseDocuments';
 
 function nfseReads(): Query[] {
   return queries.filter(
@@ -358,5 +358,48 @@ describe('crédito do paciente — depósito entra só a partir do corte', () =>
       const result = await nfseDocumentsService.getUnlinkedPaymentsByPatient('p');
       expect(result.map((r) => r.transaction_id)).toEqual(['treat']);
     }
+  });
+});
+
+// Task 7d (decisão de 02/12/2026): receita de valor zero (ou negativo) nunca é
+// pendência nem vira nota (mesma regra de get_payments_without_nfse).
+describe('receita de valor zero fora das pendências do front', () => {
+  beforeEach(() => {
+    queries.length = 0;
+    for (const k of Object.keys(responses)) delete responses[k];
+    delete overrides.single;
+    delete overrides.maybeSingle;
+    delete overrides.maybeSingleError;
+  });
+
+  it('hasNfseAmount: só valor > 0', () => {
+    expect(hasNfseAmount({ amount: 0.01 })).toBe(true);
+    expect(hasNfseAmount({ amount: '250.00' })).toBe(true);
+    expect(hasNfseAmount({ amount: 0 })).toBe(false);
+    expect(hasNfseAmount({ amount: '0' })).toBe(false);
+    expect(hasNfseAmount({ amount: -5 })).toBe(false);
+    expect(hasNfseAmount({ amount: null })).toBe(false);
+  });
+
+  it('getPaymentsWithoutNfse também descarta valor <= 0 (antes da migration em prod)', async () => {
+    responses['rpc:get_payments_without_nfse'] = [
+      { transaction_id: 'zero', amount: 0 },
+      { transaction_id: 'ok', amount: 120 },
+      { transaction_id: 'neg', amount: -3 },
+    ];
+    const result = await nfseDocumentsService.getPaymentsWithoutNfse(2026, 11);
+    expect(result.map((r) => r.transaction_id)).toEqual(['ok']);
+  });
+
+  it('getUnlinkedPaymentsByPatient exclui receita de valor <= 0', async () => {
+    responses.financial_transactions = [
+      { id: 'zero', date: '2026-11-12', amount: 0, patient_id: 'p', dentist_id: null, description: 'Canal (PIX) - 11', category: 'Tratamento' },
+      { id: 'neg', date: '2026-11-11', amount: -1, patient_id: 'p', dentist_id: null, description: 'x', category: 'Tratamento' },
+      { id: 'cent', date: '2026-11-10', amount: '0.01', patient_id: 'p', dentist_id: null, description: 'x', category: 'Tratamento' },
+    ];
+    responses.nfse_documents = [];
+    overrides.maybeSingle = { nfse_issuers: { app_emission_start_date: '2026-12-01' } };
+    const result = await nfseDocumentsService.getUnlinkedPaymentsByPatient('p');
+    expect(result.map((r) => r.transaction_id)).toEqual(['cent']);
   });
 });

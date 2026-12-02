@@ -97,6 +97,15 @@ export function isNfseEligibleIncome(
   return !!cutoff && !!t.date && t.date >= cutoff;
 }
 
+/**
+ * Receita com valor que pode virar nota (Task 7d, decisão de 02/12/2026):
+ * valor zero ou negativo (ex.: pagamento coberto 100% pelo crédito) nunca é
+ * pendência nem vira nota — mesma regra de get_payments_without_nfse.
+ */
+export function hasNfseAmount(t: { amount: number | string | null }): boolean {
+  return t.amount != null && Number(t.amount) > 0;
+}
+
 /** Data de corte do emissor da clínica; sem emissor, sem corte ou erro de leitura → null. */
 async function getEmissionCutoff(clinicId: string): Promise<string | null> {
   const { data, error } = await supabase
@@ -312,7 +321,9 @@ export const nfseDocumentsService = {
       p_month: month,
     });
     if (error) throw error;
-    return (data || []) as PaymentWithoutNfse[];
+    // o SQL já exclui valor <= 0 (20261202_nfse_fase2_zero_amount.sql); o filtro
+    // aqui cobre o intervalo até a migration ser aplicada em prod
+    return ((data || []) as PaymentWithoutNfse[]).filter(hasNfseAmount);
   },
 
   /**
@@ -344,7 +355,9 @@ export const nfseDocumentsService = {
       id: string; date: string; amount: number | string; patient_id: string | null;
       dentist_id: string | null; description: string | null; category: string | null;
     };
-    const data = ((rows || []) as unknown as IncomeRow[]).filter((t) => isNfseEligibleIncome(t, cutoff));
+    const data = ((rows || []) as unknown as IncomeRow[]).filter(
+      (t) => isNfseEligibleIncome(t, cutoff) && hasNfseAmount(t),
+    );
     if (data.length === 0) return [];
 
     // Filter out transactions that already have an active NFS-e
