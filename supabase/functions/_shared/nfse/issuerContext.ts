@@ -114,8 +114,8 @@ export async function loadIssuerContext(
 
 /** Emitir/verificar nota de pagamento: não dentista-só, não viewer. O owner legado vale como admin. */
 export const EMIT_ROLES = ["admin", "manager", "assistant", "editor"] as const;
-/** Cancelar / retirar da fila / registrar cancelamento. */
-export const CANCEL_ROLES = ["admin", "manager"] as const;
+/** Cancelar / retirar da fila / registrar cancelamento. A secretária (assistant) cancela na clínica (03/12/2026). */
+export const CANCEL_ROLES = ["admin", "manager", "assistant"] as const;
 
 function hasRole(roles: string[], allowed: readonly string[]): boolean {
   return roles.some((r) => allowed.includes(r) || r === "owner");

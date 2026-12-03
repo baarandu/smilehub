@@ -98,12 +98,15 @@ describe('NfseAppNoteActions', () => {
     expect(screen.getByText(/fora do ar há mais de 24 h/)).toBeInTheDocument();
   });
 
-  it('emitida: "Cancelar" e "Já cancelei no portal" só para admin/manager', () => {
-    const { unmount } = render(<NfseAppNoteActions doc={doc({ status: 'issued' })} now={now} />);
-    expect(screen.getByRole('button', { name: /^cancelar$/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /já cancelei no portal/i })).toBeInTheDocument();
-    unmount();
-    roles = ['assistant'];
+  it('emitida: "Cancelar" e "Já cancelei no portal" para admin/manager e secretária (assistant); dentista-só não', () => {
+    for (const r of [['admin'], ['assistant']]) {
+      roles = r;
+      const { unmount } = render(<NfseAppNoteActions doc={doc({ status: 'issued' })} now={now} />);
+      expect(screen.getByRole('button', { name: /^cancelar$/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /já cancelei no portal/i })).toBeInTheDocument();
+      unmount();
+    }
+    roles = ['dentist'];
     render(<NfseAppNoteActions doc={doc({ status: 'issued' })} now={now} />);
     expect(screen.queryByRole('button', { name: /^cancelar$/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /já cancelei no portal/i })).toBeNull();
@@ -135,12 +138,12 @@ describe('NfseAppNoteActions', () => {
     expect(screen.queryByText(/Pode cancelar até|Prazo de 24 h/)).toBeNull();
   });
 
-  it('assistente vê "Verificar" mas não "Retirar da fila"; viewer não vê nada', () => {
+  it('secretária (assistant) vê "Verificar" e "Retirar da fila"; viewer não vê nada', () => {
     roles = ['assistant'];
     const q = doc({ status: 'queued', next_attempt_at: new Date(now.getTime() - 1000).toISOString() });
     const { unmount } = render(<NfseAppNoteActions doc={q} now={now} />);
     expect(screen.getByRole('button', { name: /^verificar$/i })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /retirar da fila/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /retirar da fila/i })).toBeInTheDocument();
     unmount();
     roles = ['viewer'];
     render(<NfseAppNoteActions doc={q} now={now} />);

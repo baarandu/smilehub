@@ -1,7 +1,8 @@
 // Mesmas listas do servidor (supabase/functions/_shared/nfse/issuerContext.ts). O servidor decide; isto só esconde
 // botões que voltariam 403. O owner legado vale como admin, como lá.
 export const EMIT_ROLES = ['admin', 'manager', 'assistant', 'editor'] as const;
-export const CANCEL_ROLES = ['admin', 'manager'] as const;
+// A secretária (assistant) é quem cancela notas na clínica (03/12/2026).
+export const CANCEL_ROLES = ['admin', 'manager', 'assistant'] as const;
 
 const has = (roles: readonly string[], allowed: readonly string[]) =>
   roles.some((r) => r === 'owner' || allowed.includes(r));

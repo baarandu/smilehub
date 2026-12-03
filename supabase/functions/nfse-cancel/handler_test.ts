@@ -17,6 +17,7 @@ const OTHER_ISSUER = "44444444-4444-4444-8444-444444444444";
 const ADMIN = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const SECRETARY = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const ASSISTANT = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const DENTIST_ONLY = "d0d0d0d0-d0d0-4d0d-8d0d-d0d0d0d0d0d0";
 const DOC = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const OTHER_DOC = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 const KEY = encodeBase64(crypto.getRandomValues(new Uint8Array(32)));
@@ -32,10 +33,12 @@ async function seed(doc: Record<string, unknown> = {}) {
   db.users.set("tok-admin", { id: ADMIN });
   db.users.set("tok-sec", { id: SECRETARY });
   db.users.set("tok-asst", { id: ASSISTANT });
+  db.users.set("tok-dent", { id: DENTIST_ONLY });
   db.tables.clinic_users = [
     { user_id: ADMIN, clinic_id: CLINIC, role: "admin", roles: ["owner"] },
     { user_id: SECRETARY, clinic_id: CLINIC, role: "secretary", roles: null },
     { user_id: ASSISTANT, clinic_id: CLINIC, role: "assistant", roles: null },
+    { user_id: DENTIST_ONLY, clinic_id: CLINIC, role: "dentist", roles: ["dentist"] },
     { user_id: ADMIN, clinic_id: OTHER_CLINIC, role: "secretary", roles: ["secretary"] },
   ];
   const base = { document: "12345678000195", document_type: "cnpj", person_kind: "pj", city_ibge_code: "5002704" };
@@ -465,11 +468,22 @@ Deno.test("confirm_portal_cancel de nota que não está issued → 400 not_cance
   assertEquals(r.seen.eventCalls, 0);
 });
 
-Deno.test("assistant → 403 em cancel/withdraw/confirm, idêntico ao 403 de nota alheia", async () => {
+// 03/12/2026: a secretária (assistant) é quem cancela notas na clínica → pode cancelar/retirar/confirmar.
+Deno.test("assistant (secretária) pode retirar da fila e pedir cancelamento", async () => {
+  const q = await seed({ status: "queued" });
+  const w = await run(q, req({ token: "tok-asst", body: act("withdraw") }));
+  assertEquals(w.status, 200, w.text);
+  const i = await seed();
+  const c = await run(i, req({ token: "tok-asst", body: act("cancel", { justificativa: JUST }) }));
+  assertEquals(c.status, 200, c.text);
+  assertEquals(c.seen.calls, 1); // pedido de cancelamento enviado ao governo
+});
+
+Deno.test("dentista-só → 403 em cancel/withdraw/confirm, idêntico ao 403 de nota alheia", async () => {
   const db = await seed({ status: "queued" });
   const alheia = await run(db, req({ token: "tok-admin", body: { action: "withdraw", document_id: OTHER_DOC } }));
   for (const body of [act("cancel", { justificativa: JUST }), act("withdraw"), act("confirm_portal_cancel")]) {
-    const r = await run(db, req({ token: "tok-asst", body }));
+    const r = await run(db, req({ token: "tok-dent", body }));
     assertEquals(r.status, 403, String(body.action));
     assertEquals(r.text, alheia.text);
     assertEquals(r.seen.clients + r.seen.calls + r.seen.eventCalls, 0);
