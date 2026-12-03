@@ -132,7 +132,7 @@ function IssueForm({ preview, transactionId, onDone }: {
   const blocked = preview.blocks.length > 0;
   const d = digits(doc);
   // o servidor tira o dest quando o tomador editado é o próprio paciente (taker.ts): só avisa se ainda sobra dest
-  const destWarning = !isTest && !!preview.dest && d !== digits(preview.dest.cpf);
+  const destWarning = !isTest && preview.dest_supported !== true && !!preview.dest && d !== digits(preview.dest.cpf);
   const takerOk = (d.length === 11 || d.length === 14) && name.trim().length > 0;
   const today = todayBrasilia();
   const competenceOk = !!competence && competence <= today;

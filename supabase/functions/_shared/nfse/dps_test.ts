@@ -161,3 +161,44 @@ Deno.test("approxTaxRate 6.5 → <pTotTribSN>6.50</pTotTribSN>", () => {
 Deno.test("simplesApuracao '2' → <regApTribSN>2</regApTribSN>", () => {
   assertStringIncludes(buildDpsXml({ ...SAMPLE, issuer: { ...SAMPLE.issuer, simplesApuracao: "2" } }), "<regApTribSN>2</regApTribSN>");
 });
+
+// Leiaute de produção reversível (NT009 Releases 1–2 entram em produção em 07/12/2026).
+// Referência gravada com o código ANTES da mudança (03/12/2026): chave desligada = byte a byte igual.
+const GOLDEN = new URL("./testing/golden/", import.meta.url);
+const PROD = { ...SAMPLE, environment: "production" as const, issuer: { ...SAMPLE.issuer, approxTaxRate: 7.98 } };
+const asProd = (testXml: string) => testXml.replace("<tpAmb>2</tpAmb>", "<tpAmb>1</tpAmb>");
+
+Deno.test("chave desligada (ausente ou false): XML de produção idêntico ao de antes da mudança", async () => {
+  const cpf = await Deno.readTextFile(new URL("dps_producao_cpf.xml", GOLDEN));
+  const cnpj = await Deno.readTextFile(new URL("dps_producao_cnpj.xml", GOLDEN));
+  const tomaCnpj = { docType: "cnpj" as const, doc: "11222333000181", name: "Empresa Teste Ltda" };
+  assertEquals(buildDpsXml(PROD), cpf);
+  assertEquals(buildDpsXml({ ...PROD, productionLayoutV2: false }), cpf);
+  assertEquals(buildDpsXml({ ...PROD, taker: tomaCnpj }), cnpj);
+  assertEquals(buildDpsXml({ ...PROD, taker: tomaCnpj, productionLayoutV2: false }), cnpj);
+});
+
+Deno.test("chave desligada: destinatário em produção continua recusado", () => {
+  assertThrows(() => buildDpsXml({ ...PROD, dest: DEST }), DpsInputError);
+  assertThrows(() => buildDpsXml({ ...PROD, dest: DEST, productionLayoutV2: false }), DpsInputError);
+});
+
+Deno.test("chave ligada: XML de produção = XML de teste, só muda tpAmb (sem e com destinatário)", async () => {
+  const on = buildDpsXml({ ...PROD, productionLayoutV2: true });
+  assertEquals(on, asProd(buildDpsXml({ ...PROD, environment: "test" })));
+  assertStringIncludes(on, "<tpAmb>1</tpAmb>");
+  assertStringIncludes(on, "<tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>");
+  assertStringIncludes(on, "<indDest>0</indDest><serv>");
+  const r = await validateXsd(on, "dpsProdRest");
+  assertEquals(r.ok, true, r.stderr);
+
+  const withDest = buildDpsXml({ ...PROD, dest: DEST, productionLayoutV2: true });
+  assertEquals(withDest, asProd(buildDpsXml({ ...PROD, environment: "test", dest: DEST })));
+  assertStringIncludes(withDest, "<indDest>1</indDest><dest><CPF>52998224725</CPF>");
+  const r2 = await validateXsd(withDest, "dpsProdRest");
+  assertEquals(r2.ok, true, r2.stderr);
+});
+
+Deno.test("chave ligada não relaxa as regras de produção (alíquota aproximada obrigatória para ME/EPP)", () => {
+  assertThrows(() => buildDpsXml({ ...SAMPLE, environment: "production", productionLayoutV2: true }), DpsInputError);
+});

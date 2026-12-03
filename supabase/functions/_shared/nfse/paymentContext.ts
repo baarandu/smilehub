@@ -72,6 +72,20 @@ export async function resolveEnvironment(
   return !error && data === true ? "production" : "test";
 }
 
+/**
+ * Leiaute de produção (NT009 Releases 1–2, previstas para a produção em 07/12/2026): chave `production_layout_v2`
+ * em nfse_runtime_flags. Ausente, desligada ou erro de leitura → leiaute antigo (nunca liga sozinho).
+ * Reversível sem deploy: se a produção recusar o leiaute novo, basta desligar a chave.
+ */
+export async function productionLayoutV2(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+): Promise<boolean> {
+  const { data, error } = await supabase
+    .from("nfse_runtime_flags").select("enabled").eq("key", "production_layout_v2").maybeSingle();
+  return !error && data?.enabled === true;
+}
+
 /** Clínica do pagamento (para checar o acesso antes de ler qualquer outro dado). Inexistente → PaymentAccessError. */
 export async function paymentClinicId(
   // deno-lint-ignore no-explicit-any

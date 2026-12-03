@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertFalse } from "@std/assert";
+import { assert, assertEquals, assertFalse, assertStringIncludes } from "@std/assert";
 import { encodeBase64 } from "@std/encoding/base64";
 import { encryptCredential } from "../_shared/nfse/crypto.ts";
 import { parsePfx } from "../_shared/nfse/pfx.ts";
@@ -608,4 +608,23 @@ Deno.test("batch respeita orçamento de tempo: para antes de iniciar item após 
   // a 3ª foi reivindicada (last_attempt_at carimbado) mas não começou: fica para a próxima execução
   assertEquals(doc(db, DOC3).status, "pending_check");
   assertEquals(doc(db, DOC3).last_attempt_at, NOW.toISOString());
+});
+
+Deno.test("reenvio de nota de PRODUÇÃO segue a chave production_layout_v2 (desligada = leiaute antigo; ligada = novo)", async () => {
+  for (const enabled of [false, true]) {
+    const db = await seed([docRow({ environment: "production" })]);
+    db.productionEnabled = true;
+    db.tables.nfse_issuers[0].approx_tax_rate = 7.98;
+    db.tables.nfse_runtime_flags = [{ key: "production_layout_v2", enabled }];
+    const r = await run(db, {
+      token: "tok-asst",
+      mock: { post: () => ({ ok: true, status: 201, data: { chaveAcesso: CHAVE, nfseXmlGZipB64: "" } }) },
+    });
+    assertEquals(r.status, 200);
+    assertEquals(r.calls.makeEnv, ["production"]);
+    const xml = await unpackXml(r.calls.posts[0]);
+    assertStringIncludes(xml, "<tpAmb>1</tpAmb>");
+    assertEquals(xml.includes("<finNFSe>0</finNFSe>"), enabled);
+    assertEquals(xml.includes("<indDest>"), enabled);
+  }
 });

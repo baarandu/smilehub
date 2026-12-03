@@ -1116,3 +1116,76 @@ Deno.test("competência = dia do pagamento de hoje é aceita (limite: não poste
   assertEquals(r.status, 200);
   assertEquals(reserves(db).length, 1);
 });
+
+// Leiaute de produção reversível: chave production_layout_v2 em nfse_runtime_flags (ausente/false = leiaute antigo).
+const layoutV2 = (db: FakeSupabase, enabled: boolean) => {
+  db.tables.nfse_runtime_flags = [
+    ...(db.tables.nfse_runtime_flags ?? []).filter((r) => r.key !== "production_layout_v2"),
+    { key: "production_layout_v2", enabled },
+  ];
+};
+
+Deno.test("produção, chave desligada (ausente ou false): XML sem finNFSe/indDest; prévia diz dest_supported=false", async () => {
+  for (const set of [undefined, false]) {
+    const db = await seedProd();
+    if (set !== undefined) layoutV2(db, set);
+    const f = fakeClient(ok);
+    const p = await call(db, PREVIEW, "tok-admin", f);
+    assertEquals(p.body.dest_supported, false);
+    const r = await call(db, EMIT, "tok-admin", f);
+    assertEquals(r.status, 200);
+    const xml = await sentXml(f);
+    assertStringIncludes(xml, "<tpAmb>1</tpAmb>");
+    assertFalse(xml.includes("finNFSe"));
+    assertFalse(xml.includes("indDest"));
+  }
+});
+
+Deno.test("produção, chave ligada: XML no leiaute novo (finNFSe, indDest) e dest_supported=true", async () => {
+  const db = await seedProd();
+  layoutV2(db, true);
+  const f = fakeClient(ok);
+  const p = await call(db, PREVIEW, "tok-admin", f);
+  assertEquals(p.body.dest_supported, true);
+  const r = await call(db, EMIT, "tok-admin", f);
+  assertEquals(r.status, 200);
+  const xml = await sentXml(f);
+  assertStringIncludes(xml, "<tpAmb>1</tpAmb>");
+  assertStringIncludes(xml, "<finNFSe>0</finNFSe>");
+  assertStringIncludes(xml, "<indDest>0</indDest>");
+});
+
+Deno.test("produção, chave ligada + destinatário ativo e pagador ≠ paciente: emite com <dest> do paciente", async () => {
+  const db = await seedProd({ issuer: { send_patient_as_dest: true } });
+  layoutV2(db, true);
+  const f = fakeClient(ok);
+  const { taker: _t, ...noTaker } = EMIT;
+  const r = await call(db, noTaker, "tok-admin", f);
+  assertEquals(r.status, 200);
+  const xml = await sentXml(f);
+  assertStringIncludes(xml, `<indDest>1</indDest><dest><CPF>${PATIENT_CPF}</CPF>`);
+  assertEquals(onlyDoc(db).dest_document, PATIENT_CPF);
+});
+
+Deno.test("teste: a chave não muda nada (teste já usa o leiaute novo e nunca envia dest)", async () => {
+  const db = await seedPay({ issuer: { send_patient_as_dest: true } });
+  layoutV2(db, true);
+  const f = fakeClient(ok);
+  const p = await call(db, PREVIEW, "tok-admin", f);
+  assertEquals(p.body.dest, null);
+  await call(db, EMIT, "tok-admin", f);
+  const xml = await sentXml(f);
+  assertStringIncludes(xml, "<tpAmb>2</tpAmb>");
+  assertStringIncludes(xml, "<indDest>0</indDest>");
+  assertFalse(xml.includes(PATIENT_CPF));
+});
+
+Deno.test("falha ao ler a chave → leiaute antigo (nunca liga sozinho)", async () => {
+  const db = await seedProd();
+  layoutV2(db, true);
+  db.failOn = "nfse_runtime_flags";
+  const f = fakeClient(ok);
+  const r = await call(db, EMIT, "tok-admin", f);
+  assertEquals(r.status, 200);
+  assertFalse((await sentXml(f)).includes("finNFSe"));
+});

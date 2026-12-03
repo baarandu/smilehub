@@ -34,6 +34,10 @@ export type DpsInput = {
   // Destinatário (pagador ≠ paciente), opcional e desligado por padrão. Só existe no leiaute da produção
   // restrita: em production lança DpsInputError (falha fechada até a virada do leiaute).
   dest?: { cpf: string; name: string };
+  // Leiaute de produção (chave `production_layout_v2` em nfse_runtime_flags). Desligada/ausente: leiaute de
+  // 09/02/2026 (sem finNFSe/indDest, sem dest). Ligada: leiaute da produção restrita (NT009 Releases 1–2, previstas
+  // para a produção em 07/12/2026). Reversível sem deploy. Só muda o leiaute; as regras de produção continuam.
+  productionLayoutV2?: boolean;
   service: { nationalCode: string; description: string };
   amount: number; // 2 casas
 };
@@ -122,9 +126,10 @@ export function buildDpsXml(i: DpsInput): string {
   el(inf, "nDPS", String(i.number));
   el(inf, "dCompet", i.competence);
   el(inf, "tpEmit", "1");
-  // Produção restrita (leiaute de 24/11/2026, NT 009) exige finNFSe (0 = NFS-e regular) aqui; a produção
-  // (leiaute 09/02/2026) ainda recusa o campo. Rever quando o governo publicar a data de virada na produção.
-  if (i.environment === "test") el(inf, "finNFSe", "0");
+  // Leiaute novo (produção restrita desde 24/11/2026; produção com a chave production_layout_v2): finNFSe
+  // (0 = NFS-e regular) aqui. O leiaute de 09/02/2026 recusa o campo.
+  const newLayout = i.environment === "test" || i.productionLayoutV2 === true;
+  if (newLayout) el(inf, "finNFSe", "0");
   el(inf, "cLocEmi", i.cityIbge);
 
   const prest = el(inf, "prest");
@@ -143,10 +148,10 @@ export function buildDpsXml(i: DpsInput): string {
   el(toma, i.taker.docType === "cnpj" ? "CNPJ" : "CPF", i.taker.doc);
   el(toma, "xNome", sanitizeXmlText(i.taker.name));
   // Produção restrita: indDest obrigatório. 0 = destinatário é o próprio tomador; 1 = grupo dest informado.
-  if (i.dest && i.environment === "production") {
-    throw new DpsInputError("destinatário (dest) só existe no leiaute da produção restrita");
+  if (i.dest && !newLayout) {
+    throw new DpsInputError("destinatário (dest) só existe no leiaute novo (produção restrita / production_layout_v2)");
   }
-  if (i.environment === "test") {
+  if (newLayout) {
     if (i.dest) {
       if (!/^\d{11}$/.test(i.dest.cpf)) throw new DpsInputError("CPF do destinatário deve ter 11 dígitos");
       el(inf, "indDest", "1");

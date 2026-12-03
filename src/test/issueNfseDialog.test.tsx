@@ -129,6 +129,21 @@ describe('IssueNfseDialog', () => {
     expect(confirmBtn()).toBeDisabled();
   });
 
+  it('produção com destinatário e dest_supported=false (chave desligada): continua bloqueado', () => {
+    preview = prod({ dest: { cpf: '52998224725', name: 'Pedro Filho' }, dest_supported: false });
+    renderIt();
+    expect(screen.getByText(/Em produção ainda não dá para enviar o destinatário/)).toBeInTheDocument();
+    expect(confirmBtn()).toBeDisabled();
+  });
+
+  it('produção com destinatário e dest_supported=true (leiaute novo ligado): sem bloqueio, destinatário aparece', () => {
+    preview = prod({ dest: { cpf: '52998224725', name: 'Pedro Filho' }, dest_supported: true });
+    renderIt();
+    expect(screen.queryByText(/Em produção ainda não dá para enviar o destinatário/)).toBeNull();
+    expect(screen.getByText(/Destinatário/)).toBeInTheDocument();
+    expect(confirmBtn()).toBeEnabled();
+  });
+
   it.each([
     ['queued', 'O sistema do governo está fora do ar — a nota foi para a fila e será enviada sozinha'],
     ['pending_check', 'Aguardando resposta do governo'],

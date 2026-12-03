@@ -51,6 +51,8 @@ export type SendDeps = {
   log: StructuredLogger;
   /** auditoria (fire-and-forget) com o resultado e metadados seguros da resposta */
   audit?: (outcome: string, r?: ApiResult<unknown>) => void;
+  /** chave production_layout_v2 (só vale para nota de produção) */
+  productionLayoutV2?: boolean;
 };
 
 export function todayInBrasilia(d: Date): string {
@@ -74,7 +76,7 @@ function nNFSe(xml: string): string | null {
 }
 
 /** DPS a partir da linha reservada; dhEmi = agora (reenvios regeram só o dhEmi). */
-export function dpsInputFromRow(issuer: IssuerRow, doc: DocRow, at: Date): DpsInput {
+export function dpsInputFromRow(issuer: IssuerRow, doc: DocRow, at: Date, productionLayoutV2 = false): DpsInput {
   const apuracao = issuer.simples_apuracao;
   const rate = issuer.approx_tax_rate;
   const input: DpsInput = {
@@ -96,6 +98,7 @@ export function dpsInputFromRow(issuer: IssuerRow, doc: DocRow, at: Date): DpsIn
     taker: { docType: doc.taker_document_type ?? "cpf", doc: doc.taker_document, name: doc.taker_name },
     service: { nationalCode: issuer.service_code, description: doc.service_description },
     amount: Number(doc.service_value),
+    ...(doc.environment === "production" && productionLayoutV2 ? { productionLayoutV2: true } : {}),
   };
   // Em teste o grupo dest nunca sai (R2), mesmo com dest_* gravado na linha (vale para reenvios do job).
   // Em produção, dest informado → DpsInputError em buildDpsXml (falha fechada até a virada do leiaute).
@@ -286,7 +289,7 @@ export async function sendReservedDps(
   const now = clock();
   let dpsXml: string;
   try {
-    const input = dpsInputFromRow(issuer, doc, now);
+    const input = dpsInputFromRow(issuer, doc, now, deps.productionLayoutV2 === true);
     if (dpsId(input) !== doc.dps_id) throw new Error("dps_id_mismatch");
     dpsXml = buildDpsXml(input);
   } catch (e) {

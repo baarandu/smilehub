@@ -15,7 +15,7 @@ import {
   loadIssuerContextForServer,
   NoCertificateError,
 } from "../_shared/nfse/issuerContext.ts";
-import type { NfseEnvironment } from "../_shared/nfse/paymentContext.ts";
+import { productionLayoutV2, type NfseEnvironment } from "../_shared/nfse/paymentContext.ts";
 import { type DocRow, sendReservedDps } from "../_shared/nfse/emitCore.ts";
 import { ORPHAN_AFTER_MS, QUEUE_STALE_MS } from "../_shared/nfse/outcome.ts";
 
@@ -161,7 +161,9 @@ async function processClaimed(c: Run, ctx: IssuerContext, d: Doc): Promise<strin
     return "issued";
   }
 
-  const res = await sendReservedDps({ supabase, client, clock, log, audit }, ctx, toDocRow(d), {
+  // Leiaute de produção pela chave production_layout_v2 (lida por linha: desligar a chave vale já no próximo envio).
+  const layoutV2 = d.environment === "production" && await productionLayoutV2(supabase);
+  const res = await sendReservedDps({ supabase, client, clock, log, audit, productionLayoutV2: layoutV2 }, ctx, toDocRow(d), {
     checkFirst: true,
     recover: true,
   });

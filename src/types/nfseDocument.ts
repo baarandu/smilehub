@@ -165,6 +165,8 @@ export interface NfsePreview {
   taker: NfseTaker | null;
   candidate: NfseTaker;
   dest: { cpf: string; name: string } | null;
+  /** Produção aceita o destinatário (chave production_layout_v2). Ausente (servidor antigo) = não. */
+  dest_supported?: boolean;
   source: string | null;
   problems: string[];
   taker_required: boolean;

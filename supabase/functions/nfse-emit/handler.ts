@@ -24,6 +24,7 @@ import {
   type NfseEnvironment,
   PaymentAccessError,
   paymentClinicId,
+  productionLayoutV2,
   resolveEnvironment,
 } from "../_shared/nfse/paymentContext.ts";
 import { applyTakerOverride, resolveTaker, type Taker } from "../_shared/nfse/taker.ts";
@@ -192,8 +193,11 @@ async function handlePreview(c: Ctx, ftId: string): Promise<Response> {
   // Competência = dia exato do pagamento (igual às notas do portal). Pagamento com data futura por engano: o
   // diálogo mostra a data e a emissão recusa (future_competence) antes de reservar número.
   const competence_default = payment.date ? String(payment.date).slice(0, 10) : null;
+  // Destinatário em produção só no leiaute novo (chave production_layout_v2); em teste o dest nunca sai (R2).
+  const layoutV2 = environment === "production" && await productionLayoutV2(supabase);
   const out: Record<string, unknown> = {
     environment,
+    dest_supported: environment === "test" || layoutV2,
     blocks,
     // avisos que pedem confirmação no diálogo (não bloqueiam): ex. legacy_tooth_mark
     warnings,
@@ -297,8 +301,11 @@ async function handleEmit(c: Ctx, body: EmitBody): Promise<Response> {
   if (final.problems.length > 0 || !final.taker) {
     return json(400, { code: final.problems[0] ?? "taker_document_missing" });
   }
-  // dest só existe no leiaute da produção restrita: em produção falharia DEPOIS de consumir o número.
-  if (environment === "production" && final.dest) return json(400, { code: "dest_unsupported_in_production" });
+  // dest só existe no leiaute novo: com a chave desligada, em produção falharia DEPOIS de consumir o número.
+  const layoutV2 = environment === "production" && await productionLayoutV2(supabase);
+  if (environment === "production" && final.dest && !layoutV2) {
+    return json(400, { code: "dest_unsupported_in_production" });
+  }
   const taker = final.taker;
   const dest = environment === "test" ? null : final.dest;
 
@@ -394,7 +401,9 @@ async function handleEmit(c: Ctx, body: EmitBody): Promise<Response> {
     queued_since: null,
   };
   const client = c.deps.makeClient({ env: environment, certPem: ctx.chainPem, keyPem: ctx.keyPem });
-  const result = await sendReservedDps({ supabase, client, clock, log, audit }, ctx, doc, { checkFirst: false });
+  const result = await sendReservedDps(
+    { supabase, client, clock, log, audit, productionLayoutV2: layoutV2 }, ctx, doc, { checkFirst: false },
+  );
   return sendResponse(result);
 }
 
