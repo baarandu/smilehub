@@ -157,7 +157,7 @@ describe('IssueNfseDialog', () => {
     emitFn.mockRejectedValue(new NfseFunctionError({ code: 'future_competence' }, 400));
     renderIt();
     fireEvent.click(confirmBtn()!);
-    expect(await screen.findByText('A competência não pode ser uma data futura.')).toBeInTheDocument();
+    expect(await screen.findByText('A competência não pode ser uma data futura. Confira a data do pagamento.')).toBeInTheDocument();
   });
 
   it('erro no preview: mensagem em PT', () => {
@@ -291,5 +291,15 @@ describe('IssueNfseDialog — conferência antes de emitir (tomador/valor/compet
     renderIt();
     fillTaker();
     expect(summary()).not.toHaveTextContent(/pagou|paciente/);
+  });
+});
+
+describe('IssueNfseDialog — pagamento com data futura (competência = dia do pagamento)', () => {
+  it('mostra a mensagem e não deixa emitir', () => {
+    preview = base({ competence_default: '2099-01-10' });
+    renderIt();
+    fillTaker();
+    expect(screen.getAllByText('A competência não pode ser uma data futura. Confira a data do pagamento.').length).toBeGreaterThan(0);
+    expect(confirmBtn()).toBeDisabled();
   });
 });

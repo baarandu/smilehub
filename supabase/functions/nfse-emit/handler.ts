@@ -189,7 +189,9 @@ async function handlePreview(c: Ctx, ftId: string): Promise<Response> {
   const description_default = environment === "test"
     ? testDescription(issuer)
     : sanitizeXmlText(String(issuer.default_description || payment.description || ""));
-  const competence_default = payment.date ? String(payment.date).slice(0, 7) + "-01" : null;
+  // Competência = dia exato do pagamento (igual às notas do portal). Pagamento com data futura por engano: o
+  // diálogo mostra a data e a emissão recusa (future_competence) antes de reservar número.
+  const competence_default = payment.date ? String(payment.date).slice(0, 10) : null;
   const out: Record<string, unknown> = {
     environment,
     blocks,

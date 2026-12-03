@@ -554,7 +554,7 @@ Deno.test("preview não reserva nem envia; em teste não devolve CPF/nome do pag
   assertEquals(r.body.taker_required, true);
   assertEquals(r.body.blocks, []);
   assertEquals(r.body.amount, 250);
-  assertEquals(r.body.competence_default, "2026-11-01");
+  assertEquals(r.body.competence_default, "2026-11-15"); // dia exato do pagamento (igual ao portal)
   assertEquals(r.body.existing, undefined);
   for (const secret of [PAYER_CPF, PATIENT_CPF, "Joana", "Pedro"]) assertFalse(r.text.includes(secret), secret);
   assertEquals(reserves(db).length, 0);
@@ -1094,4 +1094,25 @@ Deno.test("produção: description_default vem do pagamento; a editada no body �
   const db2 = await seedProd();
   const { description: _d, ...noDesc } = noTaker;
   assertEquals((await call(db2, noDesc, "tok-admin", fakeClient(ok))).body, { code: "invalid_input" });
+});
+
+Deno.test("pagamento lançado com data futura: preview sugere a data, emissão recusa (future_competence) sem gastar número", async () => {
+  const db = await seedPay({ ft: { date: "2026-12-05" } }); // NOW = 01/12 22:30 em Brasília
+  const p = await call(db, PREVIEW, "tok-admin", fakeClient(ok));
+  assertEquals(p.body.competence_default, "2026-12-05");
+  const f = fakeClient(ok);
+  const r = await call(db, { ...EMIT, competence: "2026-12-05" }, "tok-admin", f);
+  assertEquals(r.status, 400);
+  assertEquals(r.body, { code: "future_competence" });
+  assertEquals(reserves(db).length, 0);
+  assertEquals(f.posts.length, 0);
+});
+
+Deno.test("competência = dia do pagamento de hoje é aceita (limite: não posterior à emissão)", async () => {
+  const db = await seedPay({ ft: { date: "2026-12-01" } });
+  const p = await call(db, PREVIEW, "tok-admin", fakeClient(ok));
+  assertEquals(p.body.competence_default, "2026-12-01");
+  const r = await call(db, { ...EMIT, competence: "2026-12-01" }, "tok-admin", fakeClient(ok));
+  assertEquals(r.status, 200);
+  assertEquals(reserves(db).length, 1);
 });

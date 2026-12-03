@@ -36,7 +36,7 @@ const MESSAGES: Record<string, string> = {
   legacy_mark_confirmation_required: 'Este dente tem uma nota antiga marcada como emitida fora do sistema. Confirme que esta parcela ainda não está coberta por aquela nota.',
   patient_credit: 'Crédito do paciente não recebe nota. A nota é do procedimento que o consumiu.',
   payment_date_missing: 'Este pagamento está sem data. Preencha a data para emitir.',
-  future_competence: 'A competência não pode ser uma data futura.',
+  future_competence: 'A competência não pode ser uma data futura. Confira a data do pagamento.',
   dest_unsupported_in_production: 'Em produção ainda não dá para enviar o destinatário. Desligue essa opção nas configurações do emissor.',
   cutoff_locked: 'Data de corte travada após a liberação da produção. Alterações só pelo suporte (SQL), com a consulta prévia.',
   cutoff_required: 'Defina a data de corte antes de liberar a produção deste emissor.',
