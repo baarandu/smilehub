@@ -86,6 +86,12 @@ describe('NfseIssuerSettings', () => {
     expect(screen.getByText('Isso apagará o certificado enviado e exigirá novo envio, nova verificação e nova nota de teste.')).toBeInTheDocument();
   });
 
+  it('inscrição municipal: aviso para preencher só se estiver no CNC NFS-e do município (E0120)', () => {
+    issuer = mk({ status: 'test_ok', cert_valid_until: '2099-01-01T00:00:00Z' });
+    renderIt();
+    expect(screen.getByText('Deixe em branco, a menos que a inscrição esteja cadastrada no CNC NFS-e do município. Se a prefeitura não cadastrou, o governo recusa a nota (erro E0120).')).toBeInTheDocument();
+  });
+
   it('emissor test_ok: alterar alíquota avisa só nova nota de teste', () => {
     issuer = mk({ status: 'test_ok', cert_valid_until: '2099-01-01T00:00:00Z' });
     renderIt();

@@ -61,3 +61,12 @@ Deno.test('parseErrorBody: formato desconhecido de "erro" vira SEM_CODIGO com ch
   assertEquals(c[0].message.includes('Motivo'), true);
   assertEquals(c[0].message.includes('[Mensagem,Detalhe,n]'), true);
 });
+
+Deno.test('E0120 (IM não cadastrada no CNC NFS-e do município): mensagem orienta deixar a inscrição em branco', () => {
+  // texto real devolvido pela produção restrita em 03/12/2026 (Itacaré, DPS nº 8)
+  const c = { code: 'E0120', message: 'IM do prestador não deve ser informado, pois não existem informações complementares registradas no CNC NFS-e do município emissor informado na DPS.' };
+  const m = displayMessage(c);
+  assertEquals(m.includes('Inscrição municipal'), true);
+  assertEquals(m.includes('em branco'), true);
+  assertEquals(m.startsWith('E0120'), false);
+});

@@ -385,6 +385,7 @@ function NfseIssuerSettingsContent() {
           <div className="space-y-1">
             <Label htmlFor="nfse-im">Inscrição municipal</Label>
             <Input id="nfse-im" value={form.municipal_registration} onChange={(e) => set('municipal_registration', e.target.value)} />
+            <p className="text-xs text-muted-foreground">Deixe em branco, a menos que a inscrição esteja cadastrada no CNC NFS-e do município. Se a prefeitura não cadastrou, o governo recusa a nota (erro E0120).</p>
           </div>
           <div className="space-y-1">
             <Label>UF</Label>

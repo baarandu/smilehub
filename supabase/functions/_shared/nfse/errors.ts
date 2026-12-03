@@ -4,6 +4,8 @@ const FRIENDLY: Record<string, string> = {
   E0129: 'Dados da DPS inválidos ou incompletos. Revise os campos e tente novamente.',
   E1282: 'O emitente do certificado é diferente do prestador cadastrado.',
   E1285: 'O emitente do certificado é diferente do prestador cadastrado.',
+  // Itacaré (03/12/2026): IM preenchida sem cadastro no CNC NFS-e do município.
+  E0120: 'A prefeitura não tem a inscrição municipal cadastrada no sistema nacional (CNC NFS-e). Deixe o campo "Inscrição municipal" do emissor em branco e emita de novo.',
 };
 for (let i = 1200; i <= 1209; i++) {
   FRIENDLY[`E${i}`] = 'Problema com o certificado digital (inválido, expirado ou não aceito). Verifique o certificado A1.';
