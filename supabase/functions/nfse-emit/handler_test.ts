@@ -1189,3 +1189,49 @@ Deno.test("falha ao ler a chave → leiaute antigo (nunca liga sozinho)", async 
   assertEquals(r.status, 200);
   assertFalse((await sentXml(f)).includes("finNFSe"));
 });
+
+// Descrição de produção com o dentista do pagamento (03/12/2026).
+const DENTIST_ID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+const withDentist = (db: FakeSupabase, gender: string | null, name = "Bárbara Queiroz") => {
+  db.tables.financial_transactions[0].dentist_id = DENTIST_ID;
+  db.tables.profiles = [{ id: DENTIST_ID, full_name: name, gender }];
+};
+
+Deno.test("produção: prévia descreve com o dentista do pagamento (Dra. pelo gênero) e não avisa falta de dentista", async () => {
+  const db = await seedProd();
+  withDentist(db, "female");
+  const p = await call(db, PREVIEW, "tok-admin", fakeClient(ok));
+  assertEquals(p.body.description_default, "Atendimento odontológico realizado por Dra. Bárbara Queiroz");
+  assertEquals(p.body.dentist_missing, false);
+});
+
+Deno.test("produção: dentista sem gênero no cadastro → só o nome", async () => {
+  const db = await seedProd();
+  withDentist(db, null, "Alex Souza");
+  const p = await call(db, PREVIEW, "tok-admin", fakeClient(ok));
+  assertEquals(p.body.description_default, "Atendimento odontológico realizado por Alex Souza");
+});
+
+Deno.test("produção: pagamento sem dentista → descrição padrão do emissor e dentist_missing=true", async () => {
+  const db = await seedProd({ issuer: { default_description: "Serviços odontológicos" } });
+  const p = await call(db, PREVIEW, "tok-admin", fakeClient(ok));
+  assertEquals(p.body.description_default, "Serviços odontológicos");
+  assertEquals(p.body.dentist_missing, true);
+});
+
+Deno.test("teste: descrição continua a do teste (sem dentista) e sem aviso", async () => {
+  const db = await seedPay();
+  withDentist(db, "female");
+  const p = await call(db, PREVIEW, "tok-admin", fakeClient(ok));
+  assertFalse(String(p.body.description_default).includes("Bárbara"));
+  assertEquals(p.body.dentist_missing, false);
+});
+
+Deno.test("produção: a descrição enviada no XML é a do diálogo (a do dentista, se não for editada)", async () => {
+  const db = await seedProd();
+  withDentist(db, "female");
+  const f = fakeClient(ok);
+  const r = await call(db, { ...EMIT, description: "Atendimento odontológico realizado por Dra. Bárbara Queiroz" }, "tok-admin", f);
+  assertEquals(r.status, 200);
+  assertStringIncludes(await sentXml(f), "<xDescServ>Atendimento odontológico realizado por Dra. Bárbara Queiroz</xDescServ>");
+});

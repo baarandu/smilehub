@@ -4,6 +4,7 @@
 //   mode 'test_note' → nota de teste avulsa da fase 1 (admin, sem pagamento). Sem mode = test_note.
 // O ambiente é decidido no servidor (chave global + emissor em production); o do cliente é ignorado.
 // Nunca devolve nem loga XML, PEM, CPF/CNPJ, corpo de resposta ou mensagem de exceção.
+import { dentistDescription } from "../_shared/nfse/dentistDescription.ts";
 import { createLogger, type StructuredLogger } from "../_shared/logger.ts";
 import type { ApiResult, NfseClient } from "../_shared/nfse/client.ts";
 import { auditMeta, certExpired } from "../_shared/nfse/guards.ts";
@@ -24,6 +25,7 @@ import {
   type NfseEnvironment,
   PaymentAccessError,
   paymentClinicId,
+  loadPaymentDentist,
   productionLayoutV2,
   resolveEnvironment,
 } from "../_shared/nfse/paymentContext.ts";
@@ -187,9 +189,14 @@ async function handlePreview(c: Ctx, ftId: string): Promise<Response> {
     throw e;
   }
   const { payment, patient, blocks, warnings, existing } = pe;
+  // Produção: descrição com o dentista do pagamento (decisão de 03/12/2026); sem dentista, o padrão do emissor
+  // e aviso no diálogo. Teste: texto fixo do emissor (nada do pagamento vai à produção restrita).
+  const dentistText = environment === "production"
+    ? dentistDescription(await loadPaymentDentist(supabase, ftId, clinicId))
+    : null;
   const description_default = environment === "test"
     ? testDescription(issuer)
-    : sanitizeXmlText(String(issuer.default_description || payment.description || ""));
+    : dentistText ?? sanitizeXmlText(String(issuer.default_description || payment.description || ""));
   // Competência = dia exato do pagamento (igual às notas do portal). Pagamento com data futura por engano: o
   // diálogo mostra a data e a emissão recusa (future_competence) antes de reservar número.
   const competence_default = payment.date ? String(payment.date).slice(0, 10) : null;
@@ -198,6 +205,7 @@ async function handlePreview(c: Ctx, ftId: string): Promise<Response> {
   const out: Record<string, unknown> = {
     environment,
     dest_supported: environment === "test" || layoutV2,
+    dentist_missing: environment === "production" && dentistText === null,
     blocks,
     // avisos que pedem confirmação no diálogo (não bloqueiam): ex. legacy_tooth_mark
     warnings,

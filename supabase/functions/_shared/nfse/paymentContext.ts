@@ -86,6 +86,26 @@ export async function productionLayoutV2(
   return !error && data?.enabled === true;
 }
 
+/**
+ * Dentista do pagamento (financial_transactions.dentist_id → profiles). Lido da TABELA: a view
+ * financial_transactions_secure foi criada antes da coluna dentist_id (SELECT * congela as colunas).
+ * Sem dentista, sem perfil ou erro de leitura → null (a descrição cai no padrão do emissor e o diálogo avisa).
+ */
+export async function loadPaymentDentist(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  ftId: string,
+  clinicId: string,
+): Promise<{ full_name: string | null; gender: string | null } | null> {
+  const { data: ft, error } = await supabase
+    .from("financial_transactions").select("dentist_id").eq("id", ftId).eq("clinic_id", clinicId).maybeSingle();
+  if (error || !ft?.dentist_id) return null;
+  const { data: p, error: pError } = await supabase
+    .from("profiles").select("full_name, gender").eq("id", ft.dentist_id).maybeSingle();
+  if (pError || !p) return null;
+  return { full_name: p.full_name ?? null, gender: p.gender ?? null };
+}
+
 /** Clínica do pagamento (para checar o acesso antes de ler qualquer outro dado). Inexistente → PaymentAccessError. */
 export async function paymentClinicId(
   // deno-lint-ignore no-explicit-any

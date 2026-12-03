@@ -167,6 +167,8 @@ export interface NfsePreview {
   dest: { cpf: string; name: string } | null;
   /** Produção aceita o destinatário (chave production_layout_v2). Ausente (servidor antigo) = não. */
   dest_supported?: boolean;
+  /** Produção: pagamento sem dentista vinculado (a descrição usa o padrão do emissor). */
+  dentist_missing?: boolean;
   source: string | null;
   problems: string[];
   taker_required: boolean;

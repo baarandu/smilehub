@@ -69,7 +69,7 @@ describe('IssueNfseDialog', () => {
     preview = base();
     emitFn.mockResolvedValue({ outcome: 'issued', documentId: 'd1' });
     renderIt();
-    expect(screen.getByText('Serviços odontológicos (teste)')).toBeInTheDocument();
+    expect(screen.getAllByText('Serviços odontológicos (teste)').length).toBeGreaterThan(0); // campo + quadro de conferência
     expect(screen.queryByLabelText(/descrição/i)).toBeNull();
     fillTaker();
     fireEvent.click(confirmBtn()!);
@@ -316,5 +316,37 @@ describe('IssueNfseDialog — pagamento com data futura (competência = dia do p
     fillTaker();
     expect(screen.getAllByText('A competência não pode ser uma data futura. Confira a data do pagamento.').length).toBeGreaterThan(0);
     expect(confirmBtn()).toBeDisabled();
+  });
+});
+
+describe('IssueNfseDialog — descrição com o dentista (produção)', () => {
+  const summary = () => screen.getByTestId('nfse-confirm-summary');
+
+  it('a descrição aparece no quadro "Confira antes de emitir" (vinda do dentista do pagamento)', () => {
+    preview = prod({ description_default: 'Atendimento odontológico realizado por Dra. Bárbara Queiroz', dentist_missing: false });
+    renderIt();
+    expect(summary()).toHaveTextContent('Atendimento odontológico realizado por Dra. Bárbara Queiroz');
+    expect(screen.queryByText(/sem dentista vinculado/i)).toBeNull();
+  });
+
+  it('editar a descrição atualiza o quadro', () => {
+    preview = prod({ description_default: 'Atendimento odontológico realizado por Dra. Bárbara Queiroz' });
+    renderIt();
+    fireEvent.change(screen.getByLabelText(/descrição/i), { target: { value: 'Limpeza e restauração' } });
+    expect(summary()).toHaveTextContent('Limpeza e restauração');
+  });
+
+  it('pagamento sem dentista: aviso no quadro, sem bloquear', () => {
+    preview = prod({ description_default: 'Serviços odontológicos', dentist_missing: true });
+    renderIt();
+    expect(summary()).toHaveTextContent('Pagamento sem dentista vinculado: a descrição usa o texto padrão do emissor.');
+    expect(confirmBtn()).toBeEnabled();
+  });
+
+  it('teste: o quadro mostra a descrição fixa do teste', () => {
+    preview = base();
+    renderIt();
+    fillTaker();
+    expect(summary()).toHaveTextContent('Serviços odontológicos (teste)');
   });
 });

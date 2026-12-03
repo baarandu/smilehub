@@ -264,6 +264,13 @@ function IssueForm({ preview, transactionId, onDone }: {
               <p className="text-slate-700">
                 R$ {formatMoney(Number(preview.amount))} · competência {competence ? formatDisplayDate(competence) : '—'}
               </p>
+              <p className="text-slate-700">{(isTest ? preview.description_default : description).trim() || '—'}</p>
+              {!isTest && preview.dentist_missing && (
+                <p className="flex gap-1.5 text-xs font-medium text-amber-800">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                  Pagamento sem dentista vinculado: a descrição usa o texto padrão do emissor.
+                </p>
+              )}
               {rel && (
                 <p className={`flex gap-1.5 text-xs ${rel.warn ? 'font-medium text-amber-800' : 'text-slate-600'}`}>
                   {rel.warn && <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />}
