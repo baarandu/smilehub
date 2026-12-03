@@ -89,6 +89,20 @@ export function paymentCheckbox(state: MarkState, opts: { creditOnly?: boolean }
   }
 }
 
+/**
+ * Botão "Emitir NFS-e" na ficha do paciente (03/12/2026: a secretária não acessa o Financeiro). Só a partir do
+ * corte, sem nota/marcação/registro antigo e fora do pago-só-com-crédito (R13). `canEmitHere`: produção ligada,
+ * emissor em produção e papel que emite. Quando aparece, substitui a caixinha "NF emitida" (fora do sistema).
+ */
+export function paymentEmitButton(
+  state: MarkState,
+  opts: { canEmitHere: boolean; cutoff: string | null; paymentDate: string; creditOnly?: boolean },
+): boolean {
+  if (!opts.canEmitHere || !opts.cutoff || opts.creditOnly) return false;
+  if (opts.paymentDate < opts.cutoff) return false;
+  return state.kind === 'unmarked';
+}
+
 // ---- R13 (decisão do usuário, 02/12/2026): item pago 100% com crédito ----
 // A nota do crédito sai no depósito (Task 7c); o pagamento com crédito nunca
 // gera nota, e marcá-lo contaria o dinheiro duas vezes. Marcações que já

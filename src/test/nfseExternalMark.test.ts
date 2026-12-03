@@ -55,7 +55,8 @@ vi.mock('@/services/clinicContext', () => ({
 import { nfseDocumentsService } from '@/services/nfseDocuments';
 import {
   creditItemCheckbox, creditItemMark, isCreditOnlyPayment, isPaidWithCreditOnly, itemHasNoIncome, itemMarkMode,
-  markStateForPayment, noIncomeAttachState, paymentCheckbox, paymentsForTooth, unmarkTarget, type MarkablePayment,
+  markStateForPayment, noIncomeAttachState, paymentCheckbox, paymentEmitButton, paymentsForTooth, unmarkTarget,
+  type MarkablePayment,
 } from '@/components/patients/nfseMarkRows';
 import type { NfseDocument } from '@/types/nfseDocument';
 
@@ -432,5 +433,26 @@ describe('item sem receita (crédito ou desconto total)', () => {
     // marcação antiga no item de desconto total continua visível e desmarcável
     expect(creditItemCheckbox(creditItemMark([doc({ id: 'old' })], BUDGET, 0)))
       .toMatchObject({ show: true, checked: true, disabled: false });
+  });
+});
+
+describe('paymentEmitButton (emitir pela ficha do paciente, a partir do corte)', () => {
+  const ok = { canEmitHere: true, cutoff: '2026-12-03', paymentDate: '2026-12-03' };
+  const unmarked = { kind: 'unmarked' } as const;
+
+  it('pagamento do dia do corte em diante, sem nota nem marcação → mostra Emitir', () => {
+    expect(paymentEmitButton(unmarked, ok)).toBe(true);
+    expect(paymentEmitButton(unmarked, { ...ok, paymentDate: '2026-12-20' })).toBe(true);
+  });
+  it('antes do corte, sem corte, ou sem poder emitir aqui (produção desligada/papel) → não mostra', () => {
+    expect(paymentEmitButton(unmarked, { ...ok, paymentDate: '2026-12-02' })).toBe(false);
+    expect(paymentEmitButton(unmarked, { ...ok, cutoff: null })).toBe(false);
+    expect(paymentEmitButton(unmarked, { ...ok, canEmitHere: false })).toBe(false);
+  });
+  it('já tem nota, marcação ou registro antigo, ou foi pago só com crédito → não mostra', () => {
+    expect(paymentEmitButton({ kind: 'note', doc: {} as never }, ok)).toBe(false);
+    expect(paymentEmitButton({ kind: 'marked', doc: {} as never }, ok)).toBe(false);
+    expect(paymentEmitButton({ kind: 'legacy', doc: {} as never }, ok)).toBe(false);
+    expect(paymentEmitButton(unmarked, { ...ok, creditOnly: true })).toBe(false);
   });
 });

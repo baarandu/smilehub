@@ -23,7 +23,7 @@ import type { PaymentReceivable } from '@/types/receivables';
 import { useNfseByPatient, useMarkExternalNfse, useMarkExternalToothNfse, useUnmarkExternalNfse, usePatientMarkablePayments, useDeleteNfse } from '@/hooks/useNfseDocuments';
 import { useConfirmDialog } from '@/hooks/useConfirmDialog';
 import {
-  creditItemCheckbox, creditItemMark, isCreditOnlyPayment, itemHasNoIncome, itemMarkMode, markStateForPayment,
+  creditItemCheckbox, creditItemMark, isCreditOnlyPayment, itemHasNoIncome, itemMarkMode, markStateForPayment, paymentEmitButton,
   noIncomeAttachState, paymentCheckbox, paymentsForTooth, unmarkTarget, type MarkablePayment,
 } from './nfseMarkRows';
 import { PATIENT_CREDIT_CATEGORY } from '@/services/nfseDocuments';
@@ -41,6 +41,12 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { useClinic } from '@/contexts/ClinicContext';
+import { useClinicFeature } from '@/hooks/useClinicFeature';
+import { useNfseIssuer, useNfseProductionEnabled } from '@/hooks/useNfseIssuer';
+import { IssueNfseDialog } from '@/components/nfse/IssueNfseDialog';
+import { NfseAppNoteActions } from '@/components/nfse/NfseAppNoteActions';
+import { canEmitNfse } from '@/components/nfse/nfseRoles';
 
 interface PaymentsTabProps {
   patientId: string;
@@ -94,6 +100,15 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
   const { data: markable } = usePatientMarkablePayments(patientId);
   const markablePayments = markable?.payments ?? [];
   const emissionCutoff = markable?.cutoff ?? null;
+  // Emitir pela ficha (03/12/2026): a secretária não acessa o Financeiro. Só com a produção ligada e o emissor em
+  // produção (nota de teste não aparece nesta ficha) e para papéis que emitem; o servidor decide de novo.
+  const { clinicId, roles } = useClinic();
+  const { enabled: nfseFeatureOn } = useClinicFeature('nfse');
+  const { data: nfseIssuer } = useNfseIssuer(nfseFeatureOn ? clinicId : null);
+  const { data: nfseProductionOn } = useNfseProductionEnabled();
+  const canEmitHere = nfseFeatureOn && nfseProductionOn === true && nfseIssuer?.status === 'production'
+    && canEmitNfse(roles ?? []);
+  const [issueNfseFor, setIssueNfseFor] = useState<string | null>(null);
   const creditDeposits = markablePayments.filter((p) => p.category === PATIENT_CREDIT_CATEGORY);
   const markExternalNfse = useMarkExternalNfse();
   const markExternalToothNfse = useMarkExternalToothNfse();
@@ -561,15 +576,29 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
   const renderPaymentNfseRow = (payment: MarkablePayment, item?: ItemToPay) => {
     const state = markStateForPayment(payment, nfseDocs, emissionCutoff);
     // R13: receita de R$ 0 (legado do 100% crédito) ou item pago com crédito
-    const box = paymentCheckbox(state, { creditOnly: isCreditOnlyPayment(payment, item?.tooth) });
+    const creditOnly = isCreditOnlyPayment(payment, item?.tooth);
+    const box = paymentCheckbox(state, { creditOnly });
     const checkboxId = `nfse-issued-${payment.id}`;
+    const showEmit = paymentEmitButton(state, { canEmitHere, cutoff: emissionCutoff, paymentDate: payment.date, creditOnly });
     return (
-      <div key={payment.id} className="flex items-center gap-2">
+      <div key={payment.id} className="flex flex-wrap items-center gap-2">
         <span className="text-[10px] text-slate-500 whitespace-nowrap">
           {formatDisplayDate(payment.date)} · R$ {formatMoney(payment.amount)}
         </span>
         {state.kind === 'note' ? (
-          <NfseStatusBadge status={state.doc.status} invoiceNumber={state.doc.invoice_number} />
+          <>
+            <NfseStatusBadge status={state.doc.status} invoiceNumber={state.doc.invoice_number} />
+            {state.doc.issuer_id && state.doc.financial_transaction_id === payment.id && (
+              <NfseAppNoteActions doc={state.doc} />
+            )}
+          </>
+        ) : showEmit ? (
+          <Button
+            size="sm" variant="outline" className="h-6 text-[10px] px-2"
+            onClick={() => setIssueNfseFor(payment.id)}
+          >
+            Emitir NFS-e
+          </Button>
         ) : !box.show ? null : (
           <>
             <Checkbox
@@ -1144,6 +1173,9 @@ export function PaymentsTab({ patientId }: PaymentsTabProps) {
 
       {ConfirmDialog}
 
+      {issueNfseFor && (
+        <IssueNfseDialog transactionId={issueNfseFor} open onClose={() => setIssueNfseFor(null)} />
+      )}
       {nfseTarget && (
         <NfseUploadDialog
           open={!!nfseTarget}
