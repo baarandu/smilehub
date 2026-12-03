@@ -180,11 +180,21 @@ describe('NfseIssuerSettings', () => {
       expect(screen.getByText('Isso exigirá nova nota de teste.')).toBeInTheDocument();
     });
 
-    it('test_ok: alterar a alíquota aproximada exige nova nota de teste', () => {
-      issuer = mk({ status: 'test_ok', cert_valid_until: '2099-01-01T00:00:00Z' });
+    it('alíquota aproximada (muda todo mês com o DAS) não rebaixa: sem aviso em test_ok nem em produção', () => {
+      for (const status of ['test_ok', 'production']) {
+        issuer = mk({ status, cert_valid_until: '2099-01-01T00:00:00Z' });
+        const { unmount } = renderIt();
+        fireEvent.change(screen.getByLabelText('Alíquota aproximada do Simples (%)'), { target: { value: '5' } });
+        expect(screen.queryByText(/nova nota de teste|sai de produção/i)).toBeNull();
+        unmount();
+      }
+    });
+
+    it('produção: outro dado da nota (alíquota de ISS) avisa que o emissor sai de produção', () => {
+      issuer = mk({ status: 'production', cert_valid_until: '2099-01-01T00:00:00Z' });
       renderIt();
-      fireEvent.change(screen.getByLabelText('Alíquota aproximada do Simples (%)'), { target: { value: '5' } });
-      expect(screen.getByText('Isso exigirá nova nota de teste.')).toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText(/Alíquota ISS/i), { target: { value: '3' } });
+      expect(screen.getByText('Isso tira o emissor de produção até uma nova nota de teste e nova liberação.')).toBeInTheDocument();
     });
 
     it('data de corte: ajuda com o alerta de pagamentos antigos', () => {

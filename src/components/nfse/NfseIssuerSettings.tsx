@@ -139,8 +139,10 @@ export function cutoffInvalid(saved: string, cur: string, today: string = todayL
 }
 
 const FISCAL_KEYS: (keyof FormState)[] = ['city_ibge_code', 'municipal_registration', 'document', 'person_kind', 'holder_cpf'];
-const NOTE_KEYS: (keyof FormState)[] = ['tax_regime', 'simples_anexo', 'special_regime', 'service_code', 'iss_rate', 'default_description',
-  'simples_apuracao', 'approx_tax_rate', 'send_patient_as_dest'];
+// Alíquota aproximada e anexo do Simples ficam de fora: mudam todo mês (DAS/fator R) e não rebaixam o emissor
+// (migration 20261203_nfse_status_guard_rate.sql).
+const NOTE_KEYS: (keyof FormState)[] = ['tax_regime', 'special_regime', 'service_code', 'iss_rate', 'default_description',
+  'simples_apuracao', 'send_patient_as_dest'];
 
 export function fiscalChangeWarning(status: string, saved: FormState, cur: FormState, hasCert = false): string | null {
   const norm = (k: keyof FormState, f: FormState) => {
@@ -151,6 +153,12 @@ export function fiscalChangeWarning(status: string, saved: FormState, cur: FormS
   const changed = (keys: (keyof FormState)[]) => keys.some((k) => norm(k, saved) !== norm(k, cur));
   if (hasCert && changed(['document', 'person_kind', 'holder_cpf'])) {
     return 'Isso apagará o certificado enviado e exigirá novo envio, nova verificação e nova nota de teste.';
+  }
+  if (status === 'production' && changed(FISCAL_KEYS)) {
+    return 'Isso tira o emissor de produção e exigirá nova verificação, nova nota de teste e nova liberação.';
+  }
+  if (status === 'production' && changed(NOTE_KEYS)) {
+    return 'Isso tira o emissor de produção até uma nova nota de teste e nova liberação.';
   }
   if ((status === 'verified' || status === 'test_ok') && changed(FISCAL_KEYS)) {
     return 'Isso exigirá nova verificação e nova nota de teste.';

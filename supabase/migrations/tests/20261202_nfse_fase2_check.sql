@@ -724,10 +724,11 @@ BEGIN
   -- emissor: dados fiscais novos rebaixam status; corte não; CHECKs
   -- ----------------------------------------------------------
   UPDATE public.nfse_issuers SET status = 'test_ok' WHERE id = v_issuer;
+  -- Regra de 20261203_nfse_status_guard_rate.sql: a alíquota aproximada muda todo mês e NÃO rebaixa.
   UPDATE public.nfse_issuers SET approx_tax_rate = COALESCE(approx_tax_rate, 0) + 1 WHERE id = v_issuer;
   SELECT status INTO v_status FROM public.nfse_issuers WHERE id = v_issuer;
-  IF v_status <> 'verified' THEN
-    RAISE EXCEPTION 'FALHA: mudar approx_tax_rate em test_ok deu % (esperado verified)', v_status;
+  IF v_status <> 'test_ok' THEN
+    RAISE EXCEPTION 'FALHA: mudar approx_tax_rate em test_ok deu % (esperado test_ok, regra de 20261203)', v_status;
   END IF;
   UPDATE public.nfse_issuers SET status = 'test_ok' WHERE id = v_issuer;
   UPDATE public.nfse_issuers SET send_patient_as_dest = NOT send_patient_as_dest WHERE id = v_issuer;
