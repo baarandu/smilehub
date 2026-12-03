@@ -10,7 +10,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { AlertTriangle, CheckCircle2, Clock, Loader2, XCircle } from 'lucide-react';
 import { useEmitNfse, useNfsePreview } from '@/hooks/useNfseDocuments';
 import { NfseFunctionError, type NfseEmitResult } from '@/services/nfseIssuers';
-import { formatMoney } from '@/utils/budgetUtils';
+import { formatDisplayDate, formatMoney } from '@/utils/budgetUtils';
 import { nfseErrorMessage } from './nfseErrorMessages';
 import type { NfsePreview, NfseStatus, NfseTaker } from '@/types/nfseDocument';
 import { nfseStatusLabel } from './NfseStatusBadge';
@@ -25,6 +25,28 @@ const TEST_WARNING = 'Nota de teste: digite o CPF e o nome de alguém da equipe 
 const LEGACY_MARK_WARNING = 'Este dente já tem uma nota marcada como emitida fora do sistema (registro antigo). Confirme que esta parcela ainda não está coberta por aquela nota.';
 
 const digits = (s: string) => s.replace(/\D/g, '');
+
+/** E0063 (ME/EPP): substituição não troca tomador, valor nem competência; só o cancelamento em 24 h corrige. */
+const NO_FIX_WARNING = 'Tomador, valor e competência não podem ser corrigidos depois, só cancelando em até 24 h.';
+
+/**
+ * Relação do tomador digitado com quem o pagamento registra (só produção; em teste o tomador é sempre digitado).
+ * Sem o CPF do paciente no cliente, "é o paciente" só é detectável quando o preview traz o dest (pagador ≠ paciente).
+ */
+function takerRelation(preview: NfsePreview, d: string): { text: string; warn: boolean } | null {
+  if (preview.environment === 'test' || !d) return null;
+  const registered = digits(preview.candidate?.doc ?? '');
+  if (preview.dest && d === digits(preview.dest.cpf)) {
+    return { text: 'O tomador é o paciente, mas há outro pagador registrado no pagamento.', warn: true };
+  }
+  if (registered && d !== registered) {
+    return preview.source === 'payer'
+      ? { text: 'O tomador é diferente de quem pagou (registrado no pagamento).', warn: true }
+      : { text: 'O tomador é diferente do paciente.', warn: true };
+  }
+  if (preview.source === 'payer') return { text: 'A nota sai em nome de quem pagou, não do paciente.', warn: false };
+  return null;
+}
 
 /** Hoje em Brasília (YYYY-MM-DD): a competência não pode passar disso (o servidor confere igual). */
 function todayBrasilia(): string {
@@ -230,6 +252,28 @@ function IssueForm({ preview, transactionId, onDone }: {
             />
           </div>
         )}
+
+        {!blocked && (() => {
+          const rel = takerRelation(preview, d);
+          return (
+            <div data-testid="nfse-confirm-summary" className="space-y-1.5 rounded-md border-2 border-slate-300 bg-slate-50 p-3 text-sm">
+              <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Confira antes de emitir</p>
+              <p className="text-base font-semibold text-slate-900">
+                {name.trim() || '—'} · {d ? formatDoc(d) : '—'}
+              </p>
+              <p className="text-slate-700">
+                R$ {formatMoney(Number(preview.amount))} · competência {competence ? formatDisplayDate(competence) : '—'}
+              </p>
+              {rel && (
+                <p className={`flex gap-1.5 text-xs ${rel.warn ? 'font-medium text-amber-800' : 'text-slate-600'}`}>
+                  {rel.warn && <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />}
+                  {rel.text}
+                </p>
+              )}
+              <p className="text-xs font-medium text-red-700">{NO_FIX_WARNING}</p>
+            </div>
+          );
+        })()}
 
         {legacyMark && !blocked && (
           <div className="space-y-2 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">

@@ -17,12 +17,12 @@ import {
 } from '@/hooks/useNfseDocuments';
 import { NfseUploadDialog } from '@/components/nfse/NfseUploadDialog';
 import {
-  emitCutoffBlock, isActive, isCountedNote, isExistingNote, latestRejectedByPayment, nfseOrigin,
+  emitCutoffBlock, isActive, isCountedNote, isExistingNote, latestRejectedByPayment, monthEndAlert, nfseOrigin,
 } from '@/components/nfse/nfseDocumentState';
 import { NfseStatusBadge } from '@/components/nfse/NfseStatusBadge';
 import { IssueNfseDialog } from '@/components/nfse/IssueNfseDialog';
 import { NfseAppNoteActions } from '@/components/nfse/NfseAppNoteActions';
-import { NfseNeedingActionBanner, NfseTestNotesSection, NoteProblem } from '@/components/nfse/NfseAppNotePanels';
+import { NfseMonthEndBanner, NfseNeedingActionBanner, NfseTestNotesSection, NoteProblem } from '@/components/nfse/NfseAppNotePanels';
 import { nfseErrorMessage, nfseRejectionText } from '@/components/nfse/nfseErrorMessages';
 import { canEmitNfse, EMIT_ISSUER_STATUSES } from '@/components/nfse/nfseRoles';
 import { useClinic } from '@/contexts/ClinicContext';
@@ -323,6 +323,8 @@ function NfseMonthList({ year, month }: { year: number; month: number }) {
     () => latestRejectedByPayment(paymentNotes, new Date(), environment, Infinity),
     [paymentNotes, environment],
   );
+  // Fim de mês: não existe nota retroativa; recalcula a cada render (o relógio do dia muda pouco)
+  const monthEnd = monthEndAlert(new Date(), year, m, withoutNfse, activeByPayment, environment);
   const [downloading, setDownloading] = useState(false);
   const [batchUploading, setBatchUploading] = useState(false);
 
@@ -453,6 +455,8 @@ function NfseMonthList({ year, month }: { year: number; month: number }) {
         items={needingAction}
         onReissue={emitGate.visible ? (ftId) => setIssueFor(ftId) : undefined}
       />
+
+      <NfseMonthEndBanner alert={monthEnd} />
 
       {/* Action bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">

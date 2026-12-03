@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { NfseDocument, NfseDocumentWithRelations, PaymentWithoutNfse } from '@/types/nfseDocument';
@@ -114,6 +114,25 @@ describe('NfseAppNoteActions', () => {
     expect(screen.getByRole('button', { name: /^verificar$/i })).toBeEnabled();
     expect(screen.queryByRole('button', { name: /^cancelar$/i })).toBeNull();
     expect(screen.getByRole('button', { name: /já cancelei no portal/i })).toBeInTheDocument();
+  });
+
+  it('emitida há menos de 24 h: "Pode cancelar até dd/mm às hh:mm" (horário de Brasília)', () => {
+    render(<NfseAppNoteActions doc={doc({ status: 'issued', created_at: '2026-12-02T10:00:00Z' })} now={now} />);
+    expect(screen.getByText('Pode cancelar até 03/12 às 07:00')).toBeInTheDocument();
+  });
+
+  it('emitida há mais de 24 h: avisa que o prazo de cancelamento acabou', () => {
+    render(<NfseAppNoteActions doc={doc({ status: 'issued', created_at: '2026-12-01T10:00:00Z' })} now={now} />);
+    expect(screen.getByText('Prazo de 24 h para cancelar encerrado')).toBeInTheDocument();
+    expect(screen.queryByText(/Pode cancelar até/)).toBeNull();
+  });
+
+  it('cancelamento já pedido ou nota na fila: sem indicador de prazo', () => {
+    const { unmount } = render(<NfseAppNoteActions doc={doc({ status: 'issued', created_at: '2026-12-02T10:00:00Z', cancel_requested_at: now.toISOString() })} now={now} />);
+    expect(screen.queryByText(/Pode cancelar até|Prazo de 24 h/)).toBeNull();
+    unmount();
+    render(<NfseAppNoteActions doc={doc({ status: 'queued' })} now={now} />);
+    expect(screen.queryByText(/Pode cancelar até|Prazo de 24 h/)).toBeNull();
   });
 
   it('assistente vê "Verificar" mas não "Retirar da fila"; viewer não vê nada', () => {
@@ -295,5 +314,38 @@ describe('alerta "precisa de ação"', () => {
     expect(list.getByText(/Joana/)).toBeInTheDocument();
     expect(list.getByText(/fila há mais de 24 h/i)).toBeInTheDocument();
     expect(list.getByRole('button', { name: /retirar da fila/i })).toBeInTheDocument();
+  });
+});
+
+describe('alerta de fim de mês (não existe nota retroativa)', () => {
+  const at = (iso: string) => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(iso)); };
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('30/12: falta 1 dia, conta os pagamentos do mês sem nota', () => {
+    at('2026-12-30T15:00:00Z');
+    without = [pay(), pay({ transaction_id: 'ft2' })];
+    renderTab();
+    const b = screen.getByTestId('nfse-month-end');
+    expect(b).toHaveTextContent('Falta 1 dia para fechar o mês (31/12).');
+    expect(b).toHaveTextContent('2 pagamentos deste mês ainda sem nota.');
+    expect(b).toHaveTextContent('Depois que o mês virar, a nota não pode mais ser emitida.');
+  });
+
+  it('último dia, com nota presa na fila: destaque da fila e orientação', () => {
+    at('2026-12-31T15:00:00Z');
+    without = [pay(), pay({ transaction_id: 'ft2' })];
+    paymentNotes = [doc({ status: 'queued', financial_transaction_id: 'ft2', queued_since: '2026-12-31T12:00:00Z' })];
+    renderTab();
+    const b = screen.getByTestId('nfse-month-end');
+    expect(b).toHaveTextContent('Hoje é o último dia do mês (31/12).');
+    expect(b).toHaveTextContent('1 pagamento deste mês ainda sem nota.');
+    expect(b).toHaveTextContent('1 nota na fila (sistema do governo fora do ar). Se não sair até o fim do dia 31/12, avise o contador.');
+  });
+
+  it('antes dos 3 últimos dias: sem alerta', () => {
+    at('2026-12-20T15:00:00Z');
+    without = [pay()];
+    renderTab();
+    expect(screen.queryByTestId('nfse-month-end')).toBeNull();
   });
 });

@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { AlertCircle, ChevronDown, ChevronUp, FlaskConical } from 'lucide-react';
+import { AlertCircle, CalendarClock, ChevronDown, ChevronUp, FlaskConical } from 'lucide-react';
 import { formatDisplayDate, formatMoney } from '@/utils/budgetUtils';
 import type { NfseDocument, NfseDocumentWithRelations } from '@/types/nfseDocument';
 import type { NfseActionReason } from './nfseDocumentState';
@@ -113,5 +113,38 @@ export function NfseTestNotesSection({ notes }: { notes: NfseDocumentWithRelatio
         </div>
       </CardContent>
     </Card>
+  );
+}
+
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+const ddmm = (ymd: string) => `${ymd.slice(8, 10)}/${ymd.slice(5, 7)}`;
+
+/** Fim de mês: a competência é o mês do pagamento e não existe nota retroativa (contador, 03/12/2026). */
+export function NfseMonthEndBanner({ alert }: {
+  alert: { daysLeft: number; lastDay: string; withoutNote: number; queued: number } | null;
+}) {
+  if (!alert) return null;
+  const last = ddmm(alert.lastDay);
+  const urgent = alert.daysLeft === 0;
+  return (
+    <div
+      data-testid="nfse-month-end"
+      className={`flex gap-2 rounded-xl border p-3 text-sm ${urgent ? 'border-red-300 bg-red-50 text-red-800' : 'border-amber-300 bg-amber-50 text-amber-900'}`}
+    >
+      <CalendarClock className="h-4 w-4 shrink-0 mt-0.5" />
+      <div className="space-y-0.5">
+        <p className="font-medium">
+          {urgent ? `Hoje é o último dia do mês (${last}).` : `${alert.daysLeft === 1 ? 'Falta 1 dia' : `Faltam ${alert.daysLeft} dias`} para fechar o mês (${last}).`}
+        </p>
+        {alert.withoutNote > 0 && (
+          <p>{plural(alert.withoutNote, 'pagamento', 'pagamentos')} deste mês ainda sem nota. Depois que o mês virar, a nota não pode mais ser emitida.</p>
+        )}
+        {alert.queued > 0 && (
+          <p className="font-medium">
+            {plural(alert.queued, 'nota', 'notas')} na fila (sistema do governo fora do ar). Se não sair até o fim do dia {last}, avise o contador.
+          </p>
+        )}
+      </div>
+    </div>
   );
 }

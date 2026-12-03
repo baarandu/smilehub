@@ -14,19 +14,30 @@ import {
 } from '@/hooks/useNfseDocuments';
 import { NfseFunctionError } from '@/services/nfseIssuers';
 import type { NfseDocument } from '@/types/nfseDocument';
-import { isQueueStale, verifyAvailableAt } from './nfseDocumentState';
+import { cancelWindow, isQueueStale, verifyAvailableAt } from './nfseDocumentState';
 import { nfseErrorMessage } from './nfseErrorMessages';
 import { nfseStatusLabel } from './NfseStatusBadge';
 import { canCancelNfse, canEmitNfse } from './nfseRoles';
 
 type Doc = Pick<NfseDocument,
   'id' | 'status' | 'issuer_id' | 'environment' | 'last_attempt_at' | 'next_attempt_at' | 'queued_since' | 'cancel_requested_at'
+  | 'created_at'
 > & Partial<Pick<NfseDocument, 'issued_externally'>>;
 
 interface Props {
   doc: Doc;
   /** Só para teste; senão o relógio anda sozinho (contagem "verificar em ~N min"). */
   now?: Date;
+}
+
+const BRASILIA_DAY_TIME = new Intl.DateTimeFormat('pt-BR', {
+  timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+
+/** "03/12 às 07:00" no horário de Brasília. */
+function dayTime(d: Date): string {
+  const p = Object.fromEntries(BRASILIA_DAY_TIME.formatToParts(d).map((x) => [x.type, x.value]));
+  return `${p.day}/${p.month} às ${p.hour}:${p.minute}`;
 }
 
 const errorText = (e: unknown) => (e instanceof NfseFunctionError ? nfseErrorMessage(e.payload) : nfseErrorMessage(null));
@@ -62,6 +73,7 @@ export function NfseAppNoteActions({ doc, now: fixedNow }: Props) {
   const availableAt = verifyAvailableAt(doc);
   const waitMs = availableAt ? availableAt.getTime() - now.getTime() : 0;
   const stale = isQueueStale(doc, now);
+  const cancelWin = cancelWindow(doc, now);
   const busy = recover.isPending || withdraw.isPending || cancel.isPending || portal.isPending;
 
   const fail = (e: unknown) => toast({ variant: 'destructive', title: 'Não foi possível concluir', description: errorText(e) });
@@ -121,6 +133,11 @@ export function NfseAppNoteActions({ doc, now: fixedNow }: Props) {
           O sistema do governo está fora do ar há mais de 24 h
         </p>
       )}
+      {cancelWin && (cancelWin.open ? (
+        <p className="text-xs font-medium text-amber-700">Pode cancelar até {dayTime(cancelWin.deadline)}</p>
+      ) : (
+        <p className="text-xs text-slate-500">Prazo de 24 h para cancelar encerrado</p>
+      ))}
       <div className="flex flex-wrap justify-end gap-1.5">
         {verifiable && canEmit && (
           <Button size="sm" variant="outline" className="h-7 text-xs" disabled={busy || waitMs > 0} onClick={handleVerify}>

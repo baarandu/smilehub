@@ -236,3 +236,60 @@ describe('IssueNfseDialog: revisão final (teste ignora o corte; marcação anti
     expect(await screen.findByText(/Confirme que esta parcela ainda não está coberta/)).toBeInTheDocument();
   });
 });
+
+describe('IssueNfseDialog — conferência antes de emitir (tomador/valor/competência não se corrigem depois)', () => {
+  const summary = () => screen.getByTestId('nfse-confirm-summary');
+  const FIXED = 'Tomador, valor e competência não podem ser corrigidos depois, só cancelando em até 24 h.';
+
+  it('resumo em destaque com tomador formatado, valor, competência e a frase fixa', () => {
+    preview = base();
+    renderIt();
+    fillTaker('52998224725', 'Ana da Equipe');
+    const s = summary();
+    expect(s).toHaveTextContent('Ana da Equipe');
+    expect(s).toHaveTextContent('529.982.247-25');
+    expect(s).toHaveTextContent('R$ 350,00');
+    expect(s).toHaveTextContent('01/11/2026');
+    expect(s).toHaveTextContent(FIXED);
+  });
+
+  it('bloqueado: sem resumo', () => {
+    preview = base({ blocks: ['active_note'] });
+    renderIt();
+    expect(screen.queryByTestId('nfse-confirm-summary')).toBeNull();
+  });
+
+  it('produção, pagador registrado e não alterado: avisa que a nota sai em nome de quem pagou', () => {
+    preview = prod();
+    renderIt();
+    expect(summary()).toHaveTextContent('A nota sai em nome de quem pagou, não do paciente.');
+  });
+
+  it('produção: tomador trocado em relação ao pagador registrado → aviso', () => {
+    preview = prod();
+    renderIt();
+    fillTaker('52998224725', 'Outra Pessoa');
+    expect(summary()).toHaveTextContent('O tomador é diferente de quem pagou (registrado no pagamento).');
+  });
+
+  it('produção: tomador trocado em relação ao paciente → aviso', () => {
+    preview = prod({ source: 'patient' });
+    renderIt();
+    fillTaker('52998224725', 'Outra Pessoa');
+    expect(summary()).toHaveTextContent('O tomador é diferente do paciente.');
+  });
+
+  it('produção: tomador digitado é o paciente, havendo outro pagador registrado → aviso', () => {
+    preview = prod({ dest: { cpf: '52998224725', name: 'Filho Paciente' } });
+    renderIt();
+    fillTaker('52998224725', 'Filho Paciente');
+    expect(summary()).toHaveTextContent('O tomador é o paciente, mas há outro pagador registrado no pagamento.');
+  });
+
+  it('teste: sem avisos de pagador/paciente (tomador sempre digitado)', () => {
+    preview = base();
+    renderIt();
+    fillTaker();
+    expect(summary()).not.toHaveTextContent(/pagou|paciente/);
+  });
+});

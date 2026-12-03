@@ -159,3 +159,61 @@ export function notesNeedingAction<T extends ActionDoc>(
   }
   return out;
 }
+
+/** Prazo para cancelar nota emitida (contador, 03/12/2026). Depois disso, tomador/valor/competência não têm correção fácil. */
+export const CANCEL_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+type CancelDoc = Pick<NfseDocument, 'status' | 'created_at'> & Partial<Pick<
+  NfseDocument, 'issuer_id' | 'cancel_requested_at' | 'queued_since' | 'last_attempt_at'
+>>;
+
+/**
+ * Janela de cancelamento de uma nota emitida pelo app, ainda sem pedido de cancelamento.
+ * Início conservador: a criação da linha (a reserva vem logo antes do envio, então o prazo nunca é maior que o real).
+ * Nota que passou pela fila só foi emitida na tentativa que deu certo (last_attempt_at; nada mais grava essa
+ * coluna numa nota emitida sem pedido de cancelamento).
+ */
+export function cancelWindow(d: CancelDoc, now: Date): { deadline: Date; open: boolean } | null {
+  if (d.status !== 'issued' || !d.issuer_id || d.cancel_requested_at) return null;
+  const start = d.queued_since && d.last_attempt_at ? d.last_attempt_at : d.created_at;
+  const deadline = new Date(Date.parse(start) + CANCEL_WINDOW_MS);
+  return { deadline, open: now.getTime() <= deadline.getTime() };
+}
+
+/** Alerta de fim de mês: últimos N dias do mês (em Brasília). */
+export const MONTH_END_ALERT_DAYS = 3;
+
+function brasiliaYmd(d: Date): { y: number; m: number; day: number } {
+  const [y, m, day] = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Sao_Paulo' }).format(d).split('-').map(Number);
+  return { y, m, day };
+}
+
+/**
+ * Não existe nota retroativa (contador, 03/12/2026) e a competência é o mês do pagamento: nos últimos
+ * MONTH_END_ALERT_DAYS dias do mês corrente, conta os pagamentos do mês ainda sem nota e, em produção,
+ * as notas presas na fila (governo fora do ar). Nota de teste não conta como nota. `month` 1–12.
+ */
+export function monthEndAlert(
+  now: Date,
+  year: number,
+  month: number,
+  payments: { transaction_id: string }[],
+  activeByPayment: Map<string, Pick<NfseDocument, 'status'>>,
+  environment: NfseEnvironment,
+): { daysLeft: number; lastDay: string; withoutNote: number; queued: number } | null {
+  const t = brasiliaYmd(now);
+  if (t.y !== year || t.m !== month) return null;
+  const last = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const daysLeft = last - t.day;
+  if (daysLeft >= MONTH_END_ALERT_DAYS) return null;
+  let withoutNote = 0;
+  let queued = 0;
+  for (const p of payments) {
+    const note = environment === 'production' ? activeByPayment.get(p.transaction_id) : undefined;
+    if (!note) withoutNote++;
+    else if (note.status === 'queued') queued++;
+  }
+  if (withoutNote + queued === 0) return null;
+  const lastDay = `${year}-${String(month).padStart(2, '0')}-${String(last).padStart(2, '0')}`;
+  return { daysLeft, lastDay, withoutNote, queued };
+}
