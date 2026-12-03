@@ -76,6 +76,20 @@ function nNFSe(xml: string): string | null {
 }
 
 /** DPS a partir da linha reservada; dhEmi = agora (reenvios regeram só o dhEmi). */
+/**
+ * Folga no dhEmi: desde 30/11/2026 servidores da Sefin de PRODUÇÃO com relógio atrasado recusam com E0008 ("data de
+ * emissão posterior ao processamento") um dhEmi correto mas alguns segundos à frente do relógio deles (fórum NFS-e,
+ * tópicos 2219/2220; 1ª nota real da Essência, 03/12). Contorno usado pelos emissores: dhEmi um pouco no passado.
+ */
+export const DHEMI_SKEW_MS = 2 * 60 * 1000;
+
+/** dhEmi = agora − folga, sem cair antes da meia-noite (Brasília) do dia da competência (dCompet ≤ data de dhEmi). */
+export function dhEmiFor(now: Date, competence: string): Date {
+  const skewed = new Date(now.getTime() - DHEMI_SKEW_MS);
+  const midnight = new Date(`${competence}T00:00:00-03:00`);
+  return Number.isNaN(midnight.getTime()) || skewed >= midnight || now < midnight ? skewed : midnight;
+}
+
 export function dpsInputFromRow(issuer: IssuerRow, doc: DocRow, at: Date, productionLayoutV2 = false): DpsInput {
   const apuracao = issuer.simples_apuracao;
   const rate = issuer.approx_tax_rate;
@@ -93,7 +107,7 @@ export function dpsInputFromRow(issuer: IssuerRow, doc: DocRow, at: Date, produc
     },
     series: String(issuer.dps_series ?? "1"),
     number: Number(doc.dps_number),
-    issuedAt: at,
+    issuedAt: dhEmiFor(at, doc.competence),
     competence: doc.competence,
     taker: { docType: doc.taker_document_type ?? "cpf", doc: doc.taker_document, name: doc.taker_name },
     service: { nationalCode: issuer.service_code, description: doc.service_description },

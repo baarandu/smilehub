@@ -1235,3 +1235,12 @@ Deno.test("produção: a descrição enviada no XML é a do diálogo (a do denti
   assertEquals(r.status, 200);
   assertStringIncludes(await sentXml(f), "<xDescServ>Atendimento odontológico realizado por Dra. Bárbara Queiroz</xDescServ>");
 });
+
+Deno.test("E0008: o XML enviado leva dhEmi 2 minutos antes do relógio do servidor (hora de Brasília, -03:00)", async () => {
+  const db = await seedProd();
+  const f = fakeClient(ok);
+  const r = await call(db, EMIT, "tok-admin", f);
+  assertEquals(r.status, 200);
+  // NOW = 2026-12-02T01:30:00Z = 01/12 22:30 em Brasília → dhEmi 22:28:00-03:00
+  assertStringIncludes(await sentXml(f), "<dhEmi>2026-12-01T22:28:00-03:00</dhEmi>");
+});

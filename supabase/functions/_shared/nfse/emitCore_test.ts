@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertFalse, assertNotEquals } from "@std/assert";
 import { createLogger } from "../logger.ts";
 import type { ApiResult, NfseClient } from "./client.ts";
-import { type DocRow, sendReservedDps } from "./emitCore.ts";
+import { DHEMI_SKEW_MS, dhEmiFor, type DocRow, sendReservedDps } from "./emitCore.ts";
 import type { IssuerContext } from "./issuerContext.ts";
 import { packXml, unpackXml } from "./pack.ts";
 import { parsePfx } from "./pfx.ts";
@@ -197,4 +197,18 @@ Deno.test("sendReservedDps em teste com dest_* preenchido → XML sem <dest>", a
   assertFalse(xml.includes("11144477735"));
   assertFalse(xml.includes("Pedro"));
   assert(xml.includes("<indDest>0</indDest>"));
+});
+
+// E0008 (produção, desde 30/11/2026): servidores do governo com relógio atrasado recusam dhEmi "no futuro".
+Deno.test("dhEmi vai 2 minutos antes do envio (folga para relógio atrasado do governo)", () => {
+  assertEquals(DHEMI_SKEW_MS, 120_000);
+  const now = new Date("2026-12-03T20:30:00Z"); // 17:30 em Brasília
+  assertEquals(dhEmiFor(now, "2026-12-03").toISOString(), "2026-12-03T20:28:00.000Z");
+});
+
+Deno.test("dhEmi nunca cai antes da meia-noite (Brasília) do dia da competência", () => {
+  const justAfterMidnight = new Date("2026-12-04T03:00:40Z"); // 00:00:40 de 04/12 em Brasília
+  assertEquals(dhEmiFor(justAfterMidnight, "2026-12-04").toISOString(), "2026-12-04T03:00:00.000Z");
+  // competência de dia anterior: a folga cheia vale
+  assertEquals(dhEmiFor(justAfterMidnight, "2026-12-03").toISOString(), "2026-12-04T02:58:40.000Z");
 });
