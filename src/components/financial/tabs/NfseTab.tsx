@@ -323,8 +323,8 @@ function NfseMonthList({ year, month }: { year: number; month: number }) {
     () => latestRejectedByPayment(paymentNotes, new Date(), environment, Infinity),
     [paymentNotes, environment],
   );
-  // Fim de mês: não existe nota retroativa; recalcula a cada render (o relógio do dia muda pouco)
-  const monthEnd = monthEndAlert(new Date(), year, m, withoutNfse, activeByPayment, environment);
+  // Fim de mês: só para clínica com a emissão pelo app ligada (as outras usam a aba só como controle manual)
+  const monthEnd = featureOn ? monthEndAlert(new Date(), year, m, withoutNfse, activeByPayment, environment) : null;
   const [downloading, setDownloading] = useState(false);
   const [batchUploading, setBatchUploading] = useState(false);
 

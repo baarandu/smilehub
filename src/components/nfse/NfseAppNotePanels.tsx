@@ -119,7 +119,7 @@ export function NfseTestNotesSection({ notes }: { notes: NfseDocumentWithRelatio
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 const ddmm = (ymd: string) => `${ymd.slice(8, 10)}/${ymd.slice(5, 7)}`;
 
-/** Fim de mês: a competência é o mês do pagamento e não existe nota retroativa (contador, 03/12/2026). */
+/** Fim de mês: competência = mês do pagamento. Texto suave até o contador esclarecer "não emite retroativa" (03/12/2026). */
 export function NfseMonthEndBanner({ alert }: {
   alert: { daysLeft: number; lastDay: string; withoutNote: number; queued: number } | null;
 }) {
@@ -137,7 +137,7 @@ export function NfseMonthEndBanner({ alert }: {
           {urgent ? `Hoje é o último dia do mês (${last}).` : `${alert.daysLeft === 1 ? 'Falta 1 dia' : `Faltam ${alert.daysLeft} dias`} para fechar o mês (${last}).`}
         </p>
         {alert.withoutNote > 0 && (
-          <p>{plural(alert.withoutNote, 'pagamento', 'pagamentos')} deste mês ainda sem nota. Depois que o mês virar, a nota não pode mais ser emitida.</p>
+          <p>{plural(alert.withoutNote, 'pagamento', 'pagamentos')} deste mês ainda sem nota. Emita ainda este mês: a nota de um pagamento deve sair dentro do mês do pagamento.</p>
         )}
         {alert.queued > 0 && (
           <p className="font-medium">

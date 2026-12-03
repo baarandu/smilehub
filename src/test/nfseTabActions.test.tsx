@@ -328,7 +328,7 @@ describe('alerta de fim de mês (não existe nota retroativa)', () => {
     const b = screen.getByTestId('nfse-month-end');
     expect(b).toHaveTextContent('Falta 1 dia para fechar o mês (31/12).');
     expect(b).toHaveTextContent('2 pagamentos deste mês ainda sem nota.');
-    expect(b).toHaveTextContent('Depois que o mês virar, a nota não pode mais ser emitida.');
+    expect(b).toHaveTextContent('Emita ainda este mês: a nota de um pagamento deve sair dentro do mês do pagamento.');
   });
 
   it('último dia, com nota presa na fila: destaque da fila e orientação', () => {
@@ -340,6 +340,14 @@ describe('alerta de fim de mês (não existe nota retroativa)', () => {
     expect(b).toHaveTextContent('Hoje é o último dia do mês (31/12).');
     expect(b).toHaveTextContent('1 pagamento deste mês ainda sem nota.');
     expect(b).toHaveTextContent('1 nota na fila (sistema do governo fora do ar). Se não sair até o fim do dia 31/12, avise o contador.');
+  });
+
+  it('clínica sem a emissão pelo app (flag nfse desligada): sem alerta', () => {
+    at('2026-12-31T15:00:00Z');
+    featureOn = false;
+    without = [pay()];
+    renderTab();
+    expect(screen.queryByTestId('nfse-month-end')).toBeNull();
   });
 
   it('antes dos 3 últimos dias: sem alerta', () => {
